@@ -60,6 +60,11 @@ def stop_group(process):
                 pass
         return False
 
+    if process is globals().get('app') and process.poll() is not None:
+        # A helper may still be leaving after the verified window and launcher exit.
+        deadline = time.monotonic() + 5
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
     if alive():
         if process is globals().get('app'):
             print('Isolated editor group still active. Forced cleanup required.', flush=True)
@@ -299,7 +304,7 @@ try:
                 time.sleep(0.5)
                 continue
             pages = json.load(urllib.request.urlopen(base + '/json', timeout=2))
-            if len(pages) > 1:
+            if any('editors/' in page.get('url', '') for page in pages):
                 break
         except Exception:
             pass
@@ -333,13 +338,17 @@ try:
             return call('Runtime.evaluate', params)
         call('Runtime.enable', {})
         call('Network.enable', {})
-        time.sleep(5)
-        call('Page.getFrameTree', {})
         editor_context = None
-        for cid in list(contexts):
-            result = ev('!!(window.Asc&&Asc.editor)', cid)
-            if result.get('result', {}).get('result', {}).get('value'):
-                editor_context = cid
+        for _ in range(60):
+            call('Page.getFrameTree', {})
+            for cid in list(contexts):
+                result = ev('!!(window.Asc&&Asc.editor&&window.AscDesktopEditor)', cid)
+                if result.get('result', {}).get('result', {}).get('value'):
+                    editor_context = cid
+                    break
+            if editor_context:
+                break
+            time.sleep(0.25)
         if not editor_context:
             ws.close()
             continue

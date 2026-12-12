@@ -26,7 +26,7 @@ from .bridge import MAX_CONTENT, validate_document
 from .local_save import LocalSaveQueue, durable_replace, read_verified_blob, state_directory
 from .policy import Settings, SaveError, SavePlan, check_source, fingerprint, normalized, plan_save, within
 
-VERSION = "0.2.0-preview.3"
+VERSION = "0.2.0-preview.4"
 APPS = {"wordcraft": {"docx", "odt"}, "gridcraft": {"xlsx", "ods"}, "deckcraft": {"pptx", "odp"}}
 MAX_LINE = 2 * 1024 * 1024
 MAX_DOCUMENTS = 100
@@ -180,7 +180,9 @@ class CopySession:
                     queued = self.record.blob
                     if queued is None or queued.stem != self.captured:
                         self.record.stage(read_verified_blob(self.blob))
-                    self.record.publish(force=self.force or self.closed)
+                    # Retirement shortens the sync interval, but failed writes still back off.
+                    close_due = self.closed and self.record.clock() >= self.record.retry_at
+                    self.record.publish(force=self.force or close_due)
                     if self.record.error:
                         raise SaveError(self.record.error)
                 if self.record.blob is None:

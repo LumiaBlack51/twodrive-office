@@ -1,17 +1,19 @@
 """Exercise the UNO event adapter with temporary documents, without loading an editor."""
+import gc
 import importlib.util
 import io
 import os
 import sys
 import tempfile
 import unittest
+import weakref
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 
-from twodrive_office.local_save import LocalSaveQueue
+from twodrive_office.local_save import LocalSaveQueue, read_verified_blob
 from twodrive_office.policy import SaveError, Settings, fingerprint
 
 
@@ -47,6 +49,10 @@ def workbook(version, year=2020):
     return stream.getvalue()
 
 
+class Model(SimpleNamespace):
+    """Weak-referenceable UNO stand-in."""
+
+
 class LibreOfficeEvents(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -57,7 +63,7 @@ class LibreOfficeEvents(unittest.TestCase):
         self.original = mount / "book.xlsx"
         self.original.write_bytes(workbook(1))
         self.now = 0
-        adapter = load_adapter()
+        adapter = self.adapter = load_adapter()
         adapter.time = SimpleNamespace(monotonic=lambda: self.now)
         settings = Settings(mount, mount / "copies")
         config = patch.object(Settings, "load", return_value=settings)
@@ -66,11 +72,11 @@ class LibreOfficeEvents(unittest.TestCase):
         mounted = patch("os.path.ismount", return_value=True)
         self.mounted = mounted.start()
         self.addCleanup(mounted.stop)
-        manager = self.manager = adapter.Manager.__new__(adapter.Manager)
+        manager = self.manager = adapter._manager = adapter.Manager.__new__(adapter.Manager)
         manager.dispatchers, manager.states, manager.settings = [], [], settings
         manager.local_saves = LocalSaveQueue(settings, root / "state", lambda: self.now)
         self.addCleanup(manager.local_saves.shutdown)
-        doc = self.doc = SimpleNamespace(path=self.original, modified=False, content=workbook(1))
+        doc = self.doc = Model(path=self.original, modified=False, content=workbook(1))
         doc.getURL = lambda: doc.path.as_uri()
         doc.getTitle = lambda: doc.path.name
         doc.isModified = lambda: doc.modified
@@ -94,6 +100,161 @@ class LibreOfficeEvents(unittest.TestCase):
 
     def event(self, name):
         self.manager.documentEventOccured(SimpleNamespace(EventName=name, Source=self.doc))
+
+    def run_timer(self, seconds):
+        deadline = self.now + seconds
+        callbacks = []
+
+        def sleep(delay):
+            self.now += delay
+            self.manager.running = self.now < deadline
+
+        def deliver(target, data):
+            callbacks.append(self.now)
+            target.notify(data)
+
+        self.adapter.time.sleep = sleep
+        self.manager.callback = SimpleNamespace(addCallback=deliver)
+        self.manager.queued, self.manager.running = False, True
+        self.manager.timer()
+        self.assertEqual(self.now, deadline)
+        return callbacks
+
+    def test_timer_skips_closed_original_awaiting_recovery(self):
+        self.edit(workbook(2))
+        self.tick()
+        self.mounted.return_value = False
+        self.event("OnPrepareUnload")
+        self.state.disposing(None)
+        self.mounted.return_value = True
+        self.assertEqual(len(self.run_timer(600)), 0)
+        self.assertTrue(self.manager.local_saves.pending())
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+        self.assertEqual(self.state.local.blob.read_bytes(), workbook(2))
+
+    def test_failed_close_releases_model_and_waits_for_recovery_after_restart(self):
+        self.edit(workbook(2))
+        self.tick()
+        record = self.state.local
+        state, model = weakref.ref(self.state), weakref.ref(self.doc)
+        self.mounted.return_value = False
+        self.event("OnPrepareUnload")
+        self.state.disposing(None)
+        del self.state, self.doc
+        gc.collect()
+        self.mounted.return_value = True
+        with patch("twodrive_office.local_save.read_verified_blob", wraps=read_verified_blob) as read:
+            for _ in range(2400):
+                self.now += 0.25
+                self.manager.notify(None)
+            self.assertEqual(read.call_count, 0)
+        self.assertIsNone(state())
+        self.assertIsNone(model())
+        self.assertFalse(record.guard.closed)
+        with self.assertRaises(SaveError):
+            record.publish(force=True)
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+        self.assertTrue(record.manifest.exists())
+        self.assertEqual(record.blob.read_bytes(), workbook(2))
+
+        queue = self.manager.local_saves
+        queue.shutdown()
+        restarted = LocalSaveQueue(queue.settings, queue.root, lambda: self.now)
+        self.addCleanup(restarted.shutdown)
+        restarted.tick()
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+        restarted.allow_recovery()
+        restarted.tick()
+        self.assertEqual(self.original.read_bytes(), workbook(2))
+        self.assertFalse(restarted.pending())
+
+    def test_disposed_model_during_final_save_preserves_revision_and_detaches(self):
+        self.edit(workbook(2))
+        self.tick()
+        record = self.state.local
+        self.doc.isModified = Mock(side_effect=RuntimeError("model disposed"))
+        self.state.disposing(None)
+        self.assertNotIn(self.state, self.manager.states)
+        self.assertFalse(record.auto_publish)
+        self.assertTrue(record.manifest.exists())
+        self.assertEqual(record.blob.read_bytes(), workbook(2))
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+
+    def test_paused_original_does_not_retry_after_failed_final_save(self):
+        self.edit(workbook(2))
+        self.tick()
+        record = self.state.local
+        self.mounted.return_value = False
+        self.state.disable()
+        self.mounted.return_value = True
+        self.now += 200
+        with patch.object(record, "verify_blob", wraps=record.verify_blob) as verify:
+            self.manager.notify(None)
+            verify.assert_not_called()
+        with self.assertRaises(SaveError):
+            record.publish(force=True)
+        self.assertTrue(record.manifest.exists())
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+
+    def test_closed_copy_still_retries_on_reconnect(self):
+        self.doc.path = self.original.parent.parent / "outside.xlsx"
+        self.doc.path.write_bytes(workbook(1))
+        self.state.enable()
+        self.edit(workbook(2))
+        self.tick()
+        record = self.state.local
+        self.mounted.return_value = False
+        self.state.disposing(None)
+        self.assertTrue(record.manifest.exists())
+        self.assertEqual(self.run_timer(180), [record.due_at])
+        self.assertTrue(record.manifest.exists())
+        self.mounted.return_value = True
+        retry_at = record.retry_at
+        self.assertEqual(self.run_timer(60), [retry_at])
+        self.assertEqual(record.plan.target.read_bytes(), workbook(2))
+        self.assertEqual(self.doc.path.read_bytes(), workbook(1))
+        self.assertFalse(self.manager.local_saves.pending())
+
+    def test_idle_dispatchers_release_frames_and_stop_querying_controllers(self):
+        url = SimpleNamespace(Protocol="twodrive:", Path="Toggle", Complete="twodrive:Toggle")
+        listener = SimpleNamespace(statusChanged=lambda event: None)
+        query = Mock(return_value=SimpleNamespace(getModel=lambda: None))
+        frames = []
+        for i in range(101):
+            frame = Model(getController=query)
+            frames.append(weakref.ref(frame))
+            dispatcher = self.adapter.AutoSave(None)
+            dispatcher.initialize((frame,))
+            self.assertIs(dispatcher.queryDispatch(url, "", 0), dispatcher)
+            if i:  # Leave one dispatcher without any subscription.
+                dispatcher.addStatusListener(listener, url)
+                dispatcher.removeStatusListener(listener, url)
+            del dispatcher, frame
+        gc.collect()
+        query.reset_mock()
+        for _ in range(20):
+            self.manager.refresh()
+        self.assertEqual(query.call_count, 0)
+        self.assertFalse(any(frame() for frame in frames))
+
+    def test_status_registration_tracks_active_listeners_and_handles_failed_callbacks(self):
+        url = SimpleNamespace(Protocol="twodrive:", Path="Toggle", Complete="twodrive:Toggle")
+        dispatcher = self.adapter.AutoSave(None).queryDispatch(url, "", 0)
+        active, failed = Mock(), Mock()
+        failed.statusChanged.side_effect = RuntimeError("disposed")
+        dispatcher.addStatusListener(active, url)
+        dispatcher.addStatusListener(failed, url)
+        self.assertEqual(self.manager.dispatchers, [dispatcher])
+        dispatcher.removeStatusListener(active, url)
+        self.assertEqual(self.manager.dispatchers, [])
+        dispatcher.addStatusListener(failed, url)
+        self.assertEqual(self.manager.dispatchers, [])
+        dispatcher.addStatusListener(active, url)
+        active.statusChanged.reset_mock()
+        self.manager.refresh()
+        active.statusChanged.assert_called_once()
+        dispatcher.removeStatusListener(active, url)
+        self.assertEqual(self.manager.dispatchers, [])
 
     def test_undo_after_native_save_restages_even_when_only_zip_dates_changed(self):
         self.edit(workbook(2))

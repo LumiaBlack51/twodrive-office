@@ -1,3 +1,4 @@
+import errno
 import os
 import tempfile
 import unittest
@@ -55,6 +56,49 @@ class LocalSaveTests(unittest.TestCase):
         self.queue.tick()
         self.queue.close(self.record)
         self.assertEqual(fingerprint(self.target), before)
+
+    def test_permission_failures_release_temporary_descriptors_on_every_retry(self):
+        self.record.settings = replace(self.settings, sync_interval_seconds=1)
+        self.record.stage(b"latest")
+        mkstemp, stat = tempfile.mkstemp, Path.stat
+        temporary = []
+        leaked = []
+
+        def track(**options):
+            temporary.append(mkstemp(**options))
+            return temporary[-1]
+
+        def fail_mode_read(path, *args, **kwargs):
+            # Allow preflight validation, fail only once the upload file exists.
+            if temporary and path == self.target:
+                raise OSError("stat failed")
+            return stat(path, *args, **kwargs)
+
+        for operation in ["fchmod"] * 10 + ["stat"]:
+            self.now = max(self.record.due_at, self.record.retry_at)
+            fault = (patch.object(Path, "stat", fail_mode_read) if operation == "stat"
+                     else patch("os.fchmod", side_effect=OSError("fchmod failed")))
+            with patch("tempfile.mkstemp", track), fault:
+                self.queue.tick()
+            fd, path = temporary.pop()
+            try:
+                os.fstat(fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                os.close(fd)
+                leaked.append(operation)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(self.record.error, f"{operation} failed")
+            self.assertEqual(self.target.read_bytes(), b"original")
+            self.assertEqual(self.record.blob.read_bytes(), b"latest")
+            self.assertTrue(self.record.manifest.exists())
+
+        self.now = self.record.retry_at
+        self.queue.tick()
+        self.assertEqual(self.target.read_bytes(), b"latest")
+        self.assertFalse(self.queue.pending())
+        self.assertEqual(leaked, [])
 
     def test_failed_close_retains_local_revision_and_restart_recovers_it(self):
         self.record.stage(b"latest")

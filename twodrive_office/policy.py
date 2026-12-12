@@ -194,9 +194,9 @@ def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected):
         raise SaveError("目标文件被其他程序修改，请检查后重新开启自动保存")
     fd, temporary = tempfile.mkstemp(dir=plan.target.parent, prefix=".twodrive-office-", suffix=".tmp")
     try:
-        if expected is not None:
-            os.fchmod(fd, plan.target.stat().st_mode & 0o777)
         with os.fdopen(fd, "wb") as stream:
+            if expected is not None:
+                os.fchmod(stream.fileno(), plan.target.stat().st_mode & 0o777)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())

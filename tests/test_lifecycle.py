@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import socket
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -26,6 +28,205 @@ def document(text):
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_slow_publication_allows_another_document_to_open_and_save(self):
+        from twodrive_office.policy import atomic_write
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "first.docx", root / "second.docx"
+            first.write_bytes(document("old"))
+            second.write_bytes(document("other"))
+            settings = Settings(root, root / "copies", require_mount=False, bridge_token="t" * 48)
+            now = [0]
+            bridge = Bridge(settings, state_root=root / "state", clock=lambda: now[0])
+            self.addCleanup(bridge.local_saves.shutdown)
+            data = {"source_path": str(first), "confirm_source": True}
+            key = bridge.create(data)["session_id"]
+            latest = document("first edit")
+            bridge.save(key, latest, defer=True)
+            now[0] = 180
+            server = make_server(bridge, 0)
+            self.addCleanup(server.server_close)
+            started, release = threading.Event(), threading.Event()
+            server.activity.idle = lambda timeout: release.is_set() and not server.activity.connections
+
+            def write(settings, plan, content, expected):
+                if plan.target == first:
+                    started.set()
+                    self.assertTrue(release.wait(10))
+                return atomic_write(settings, plan, content, expected)
+
+            def request(path, body=None):
+                req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}" + path,
+                                             data=body, headers={"Authorization": "Bearer " + settings.bridge_token})
+                with urllib.request.urlopen(req, timeout=3) as response:
+                    return json.load(response)
+
+            closing = threading.Event()
+            close = bridge.local_saves.close
+
+            def close_record(record):
+                closing.set()
+                close(record)
+
+            with patch("twodrive_office.local_save.atomic_write", write), \
+                    patch.object(bridge.local_saves, "close", close_record), ThreadPoolExecutor(2) as pool:
+                serving = pool.submit(serve_on_demand, server, 30, all_office=Mock())
+                try:
+                    request("/settings")
+                    self.assertTrue(started.wait(3))
+                    bridge.sessions[key].touched -= 3601
+                    # Expiry skips a busy revision instead of waiting on its I/O lock.
+                    request("/sessions", json.dumps({"document_id": "third"}).encode())
+                    self.assertIn(key, bridge.sessions)
+                    closed = pool.submit(bridge.close, key)
+                    self.assertTrue(closing.wait(3))
+                    other = request("/sessions", json.dumps(dict(data, source_path=str(second))).encode())
+                    with self.assertRaises(SaveError):
+                        bridge.create(data)
+                    content = document("second edit")
+                    request("/sessions/" + other["session_id"], content)
+                    self.assertEqual(second.read_bytes(), content)
+                    self.assertNotEqual(first.read_bytes(), latest)
+                    self.assertFalse(closed.done())
+                finally:
+                    release.set()
+                    serving.result(timeout=5)
+                self.assertEqual(closed.result(timeout=3)["status"], "saved_local")
+            self.assertEqual(first.read_bytes(), latest)
+            self.assertFalse(bridge.sessions)
+            self.assertFalse(bridge.local_saves.pending())
+
+    def test_busy_ticks_coalesce_and_exit_drains_the_worker_before_close(self):
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        bridge = Mock(sessions={"first": Mock()})
+        bridge.local_saves.pending.return_value = False
+        server = Mock(bridge=bridge)
+
+        def publish():
+            started.set()
+            self.assertTrue(release.wait(3))
+            finished.set()
+
+        def idle(timeout):
+            self.assertTrue(started.wait(3))
+            if server.handle_request.call_count < 20:
+                return False
+            release.set()
+            return True
+
+        bridge.local_saves.tick.side_effect = publish
+        server.activity.idle.side_effect = idle
+        bridge.close.side_effect = lambda key: self.assertTrue(finished.is_set())
+        serve_on_demand(server, 30, all_office=Mock())
+        bridge.local_saves.tick.assert_called_once()
+        bridge.close.assert_called_once_with("first")
+
+    def test_background_tick_error_is_reported_on_idle_exit(self):
+        server = Mock()
+        server.bridge.local_saves.tick.side_effect = RuntimeError("broken worker")
+        with self.assertRaisesRegex(RuntimeError, "broken worker"):
+            serve_on_demand(server, 30, all_office=Mock())
+
+    def test_pruning_pending_session_never_writes_on_open_or_waits_for_slow_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.docx"
+            original, edited = document("original"), document("pending")
+            source.write_bytes(original)
+            settings = Settings(root, root / "copies", require_mount=False, bridge_token="t" * 48)
+            bridge = Bridge(settings, state_root=root / "state")
+            self.addCleanup(bridge.local_saves.shutdown)
+            data = {"source_path": str(source), "confirm_source": True}
+            key = bridge.create(data)["session_id"]
+            bridge.save(key, edited, defer=True)
+            session = bridge.sessions[key]
+            session.touched -= 3601
+            started, release = threading.Event(), threading.Event()
+
+            def blocked(*args):
+                started.set()
+                self.assertTrue(release.wait(8))
+                raise OSError("offline")
+
+            with patch("twodrive_office.local_save.atomic_write", blocked), ThreadPoolExecutor(2) as pool:
+                try:
+                    other = pool.submit(bridge.create, {"document_id": "other"})
+                    self.assertIn("session_id", other.result(timeout=2))
+                    self.assertFalse(started.is_set())
+                    self.assertTrue(session.local.closed)
+                    self.assertNotIn(key, bridge.sessions)
+                    job = pool.submit(bridge.local_saves.tick)
+                    self.assertTrue(started.wait(2))
+                    another = pool.submit(bridge.create, {"document_id": "another"})
+                    self.assertIn("session_id", another.result(timeout=2))
+                    with self.assertRaises(SaveError):
+                        bridge.create(data)
+                finally:
+                    release.set()
+                job.result(timeout=3)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(session.local.blob.read_bytes(), edited)
+            self.assertFalse(session.local.guard.closed)
+
+    def test_pruned_session_retains_target_exclusion_until_retry_succeeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.docx"
+            original, edited = document("original"), document("pending")
+            source.write_bytes(original)
+            now = [0]
+            settings = Settings(root, root / "copies", require_mount=False,
+                                bridge_token="t" * 48, sync_interval_seconds=1)
+            bridge = Bridge(settings, state_root=root / "state", clock=lambda: now[0])
+            self.addCleanup(bridge.local_saves.shutdown)
+            data = {"source_path": str(source), "confirm_source": True}
+            key = bridge.create(data)["session_id"]
+            bridge.save(key, edited, defer=True)
+            session = bridge.sessions[key]
+            session.touched -= 3601
+            with patch("twodrive_office.local_save.atomic_write", side_effect=OSError("offline")):
+                with self.assertRaises(SaveError):
+                    bridge.create(data)
+                bridge.local_saves.tick()
+                self.assertEqual(session.local.failures, 1)
+            self.assertNotIn(key, bridge.sessions)
+            self.assertTrue(session.local.closed)
+            self.assertFalse(session.local.guard.closed)
+            self.assertEqual(session.local.blob.read_bytes(), edited)
+            self.assertTrue(session.local.manifest.exists())
+            self.assertEqual(source.read_bytes(), original)
+            now[0] = 2
+            bridge.local_saves.tick()
+            self.assertEqual(source.read_bytes(), edited)
+            self.assertTrue(session.local.guard.closed)
+            self.assertNotEqual(bridge.create(data)["session_id"], key)
+
+    def test_expired_native_session_only_allows_publication_after_safe_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "native.docx"
+            original, edited = document("original"), document("pending")
+            source.write_bytes(original)
+            settings = Settings(root, root / "copies", require_mount=False, bridge_token="t" * 48)
+            bridge = Bridge(settings, state_root=root / "state")
+            self.addCleanup(bridge.local_saves.shutdown)
+            key = bridge.create({"source_path": str(source), "confirm_source": True,
+                                 "native_publish": True})["session_id"]
+            bridge.save(key, edited, defer=True)
+            session = bridge.sessions[key]
+            session.touched -= 3601
+            bridge.prune()
+            self.assertNotIn(key, bridge.sessions)
+            bridge.local_saves.tick()
+            self.assertTrue(bridge.local_saves.pending())
+            self.assertFalse(bridge.local_saves.has_runnable_work())
+            self.assertFalse(session.local.guard.closed)
+            self.assertEqual(source.read_bytes(), original)
+            bridge.local_saves.allow_recovery()
+            bridge.local_saves.tick()
+            self.assertEqual(source.read_bytes(), edited)
+            self.assertTrue(session.local.guard.closed)
+
     def test_idle_exit_ignores_orphaned_editor_and_preserves_native_pending(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

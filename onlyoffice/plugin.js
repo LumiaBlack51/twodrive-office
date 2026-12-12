@@ -82,6 +82,13 @@
     function jsonPost(path, data) {
         return request(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
     }
+    function decodeBase64(encoded) {
+        // Avoid an iterator and a callback per byte on the editor's main thread.
+        const raw = atob(encoded);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
+        return bytes;
+    }
     async function exportedBytes(format) {
         // Desktop's file frames share the native SDK. This adapter is capability checked;
         // browser-hosted ONLYOFFICE Docs is deliberately unsupported.
@@ -107,7 +114,7 @@
                 if (typeof field === "string" && /^file:\/\/.*\/recover\//.test(field)) roots.push(field.replace(/\/$/, ""));
             }
         }
-        const binary = Uint8Array.from(atob(snapshot.binary.split(";").slice(3).join(";")), c => c.charCodeAt(0));
+        const binary = decodeBase64(snapshot.binary.split(";").slice(3).join(";"));
         const names = new Set();
         const pattern = /\b([a-zA-Z0-9_.-]{1,128}\.(?:png|jpe?g|gif|bmp|svg|emf|wmf|tiff?|webp|bin|mp4|wav|mp3|xlsx))\b/gi;
         // Native resources are encoded as UTF-16 strings; a field may start at either alignment.
