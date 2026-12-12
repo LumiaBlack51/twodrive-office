@@ -49,7 +49,7 @@ class DocumentState(unohelper.Base, XModifyListener):
         self.manager, self.document = manager, document
         self.document_id = str(uuid.uuid4())
         self.enabled = self.saving = self.closed = False
-        self.plan = self.expected = self.local = None
+        self.plan = self.local = None
         self.content_digest = None
         self.error = ""
         self.status = "自动保存：关"
@@ -113,36 +113,74 @@ class DocumentState(unohelper.Base, XModifyListener):
             if os.environ.get("TWODRIVE_OFFICE_DEBUG") == "1":
                 print("TwoDrive auto-enable failed:", repr(exc), flush=True)
 
+    def disable(self):
+        record = self.local
+        try:
+            self.manager.local_saves.close(record)
+        finally:
+            # Even if reopening fails, never use a record whose lock was released.
+            self.local = self.content_digest = None
+            self.enabled, self.manually_disabled = False, True
+            self.status = "自动保存：关；本地待同步版本已保留" if record.blob else "自动保存：关"
+
     def enable(self, copy_directory=None):
-        self.manager.settings = Settings.load()
+        settings = Settings.load()
         source = self.source()
-        self.plan = plan_save(self.manager.settings, source, self.document.getTitle(),
-                              self.document_id, self.format(), copy_directory)
-        if self.plan.in_place and self.document.isReadonly():
+        plan = plan_save(settings, source, self.document.getTitle(),
+                         self.document_id, self.format(), copy_directory)
+        if plan.in_place and self.document.isReadonly():
             raise SaveError("当前文档只读，请以可编辑方式打开")
         # Existing encryption credentials cannot be retained in a standalone exported copy.
         if any(p.Name in ("Password", "EncryptionData") and p.Value for p in self.document.getArgs()):
             raise SaveError("加密文档暂不支持自动保存，请手动保存")
-        self.expected = fingerprint(self.plan.target)
         if self.local:
-            self.manager.local_saves.close(self.local)
-        self.manager.local_saves.settings = self.manager.settings
-        self.local = self.manager.local_saves.open(self.plan, self.expected)
+            self.disable()
+        self.manager.local_saves.settings = self.manager.settings = settings
+        # Closing can publish the previous revision and change this fingerprint.
+        self.local = self.manager.local_saves.open(plan, fingerprint(plan.target))
+        self.plan = plan
         if self.plan.in_place:
-            self.local.writer = self.publish_original
+            # A failed publication can outlive this session and its document URL.
+            self.local.writer = lambda record=self.local: self.publish_original(record)
         self.content_digest = None
         self.enabled_source = source
         self.pending = PendingSave(self.manager.settings.debounce_seconds, self.manager.settings.max_wait_seconds)
-        self.enabled, self.error = True, ""
+        self.enabled, self.manually_disabled, self.error = True, False, ""
         self.pending.changed(time.monotonic())
         self.status = "自动保存：开，待保存"
 
-    def publish_original(self):
+    def checked_source(self):
+        source = self.source()
+        if source != self.enabled_source or (self.plan.in_place and normalized(source) != self.plan.target):
+            self.enabled = False
+            self.manually_disabled = True
+            raise SaveError("文档已另存为新文件，请重新开启自动保存")
+        return source
+
+    def native_saved(self):
+        # Save As to another URL must never acknowledge the old file's revision.
+        self.checked_source()
+        if not self.plan.in_place:
+            return
+        prepare_target(self.local.settings, self.plan)
+        verified = fingerprint(self.plan.target)
+        if verified is None:
+            raise SaveError("原文件已移动或删除，保存已停止")
+        # Ctrl+S may have written a different model since our last export.
+        # Undo to that export must stage it again before clearing the dirty flag.
+        self.content_digest = None
+        self.local.native_saved(verified)
+        self.pending.succeeded(self.pending.revision, time.monotonic())
+        self.status, self.error = "已本地保存，云端由 TwoDrive 同步", ""
+
+    def publish_original(self, record):
         # Keep LibreOffice's native medium/file identity current. Replacing its
         # file behind its back would make the next Ctrl+S ask about an external
         # modification. This callback is invoked only on the UNO UI thread.
-        if self.source() != self.enabled_source or self.closed or self.document.isModified():
+        if (record is not self.local or record.plan != self.plan or self.closed or not self.enabled
+                or self.document.isModified()):
             raise SaveError("新修改仍待本地保存；已有本地版本继续保留")
+        self.checked_source()
         self.saving = True
         try:
             self.document.storeSelf((prop("InteractionHandler", AbortInteraction()),))
@@ -158,12 +196,7 @@ class DocumentState(unohelper.Base, XModifyListener):
         now, revision = time.monotonic(), self.pending.revision
         self.saving = True
         try:
-            # A native Save As changes identity. Stop instead of saving to the old file.
-            current_source = self.source()
-            if current_source != self.enabled_source:
-                self.enabled = False
-                raise SaveError("文档已另存为新文件，请重新开启自动保存")
-            check_source(current_source)
+            check_source(self.checked_source())
             self.local.validate()
             common = (prop("InteractionHandler", AbortInteraction()),)
             filters = {"odt": "writer8", "ods": "calc8", "odp": "impress8",
@@ -185,6 +218,8 @@ class DocumentState(unohelper.Base, XModifyListener):
                 if digest != self.content_digest:
                     self.local.stage(content)
                     self.content_digest = digest
+                elif self.local.blob:
+                    self.local.verify_blob()
             if self.plan.in_place:
                 self.document.setModified(False)
             self.pending.succeeded(revision, now)
@@ -257,11 +292,22 @@ class Manager(unohelper.Base, XCallback, XDocumentEventListener):
             if state.enabled and not state.closed and state.pending.due(now):
                 state.save()
         self.local_saves.tick()
+        changed = False
         for state in self.states:
-            if state.local and state.local.error:
+            if not state.enabled or not state.local:
+                continue
+            previous = state.status
+            if state.error:
+                state.status = state.error
+            elif state.pending.revision > state.pending.saved_revision:
+                state.status = "自动保存：开，待保存"
+            elif state.local.error:
                 state.status = "本地版本已保留；提交 TwoDrive 失败：" + state.local.error
-            elif state.local and not state.local.blob and state.content_digest:
+            elif not state.local.blob and state.content_digest:
                 state.status = "已提交 TwoDrive，等待云端同步"
+            changed |= previous != state.status
+        if changed:
+            self.refresh()
 
     def documentEventOccured(self, event):
         if event.EventName in ("OnLoad", "OnNew", "OnViewCreated"):
@@ -282,11 +328,11 @@ class Manager(unohelper.Base, XCallback, XDocumentEventListener):
             state = next((s for s in self.states if s.document == event.Source), None)
             if state and not state.enabled:
                 state.auto_enable()
-            if state and state.enabled and state.plan.in_place and not state.saving:
-                state.expected = fingerprint(state.plan.target)
-                state.local.native_saved()
-                state.pending.succeeded(state.pending.revision, time.monotonic())
-                state.status, state.error = "已本地保存，云端由 TwoDrive 同步", ""
+            if state and state.enabled and not state.saving:
+                try:
+                    state.native_saved()
+                except (SaveError, OSError) as exc:
+                    state.status = state.error = str(exc)
         self.refresh()
 
     def disposing(self, event):
@@ -359,13 +405,7 @@ class AutoSave(unohelper.Base, XJob, XJobExecutor, XDispatchProvider, XDispatch,
                 if state.enabled:
                     if state.pending.revision > state.pending.saved_revision:
                         state.save()
-                    instance.local_saves.close(state.local)
-                    retained = bool(state.local.blob)
-                    state.local = None
-                    state.enabled, state.status = False, "自动保存：关"
-                    if retained:
-                        state.status = "自动保存：关；本地待同步版本已保留"
-                    state.manually_disabled = True
+                    state.disable()
                 else:
                     source = state.source()
                     plan = plan_save(instance.settings, source, state.document.getTitle(), state.document_id, state.format())
@@ -375,13 +415,10 @@ class AutoSave(unohelper.Base, XJob, XJobExecutor, XDispatchProvider, XDispatch,
                         if directory is None:
                             return
                     state.enable(directory)
-                    state.manually_disabled = False
-                    state.enabled_source = source
             elif action == "ChooseDestination":
                 directory = instance.choose_directory(instance.settings.copy_directory)
                 if directory:
                     state.enable(directory)
-                    state.enabled_source = state.source()
             elif action == "SaveNow":
                 if state.enabled:
                     state.pending.changed(time.monotonic())

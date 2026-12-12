@@ -6,7 +6,7 @@
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center">
   <a href="#get-started"><strong>Get started</strong></a> ·
-  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.2">Linux preview downloads</a> ·
+  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.3">Linux preview downloads</a> ·
   <a href="docs/usage.md">Usage and recovery (中文)</a> ·
   <a href="docs/verification.md">Verification record</a>
 </p>
@@ -23,7 +23,7 @@ Open a document in your TwoDrive mount on Linux and AutoSave turns on for that d
 
 ## Get started
 
-For LibreOffice and ONLYOFFICE, use Python 3.10+ and an active TwoDrive mount. From the source checkout, configure the mount and run the installer for your editor. Restart the editor when convenient. [Set up the TwoDrive client](https://github.com/LumiaBlack51/twodrive/blob/main/doc/getting-started.md) · [Download v0.3.2 source with the installers](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.2.zip)
+For LibreOffice and ONLYOFFICE, use Python 3.10+ and an active TwoDrive mount. From the source checkout, configure the mount and run the installer for your editor. Restart the editor when convenient. [Set up the TwoDrive client](https://github.com/LumiaBlack51/twodrive/blob/main/doc/getting-started.md) · [Download v0.3.3 source with the installers](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.3.zip)
 
 ```bash
 python3 -m twodrive_office.cli configure
@@ -35,7 +35,7 @@ python3 scripts/install.py --libreoffice
 python3 scripts/install.py --onlyoffice --bridge
 ```
 
-The v0.3.2 release includes the OXT, the ONLYOFFICE plugin, the Wine x64 ZIP and SHA-256 checksums. ONLYOFFICE also needs the bridge and its connection settings. For Wine, exit the target bottle and follow the instructions in the extracted package. [Downloads](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.2) · [Wine guide](docs/wine.md#installation)
+The v0.3.3 release includes the OXT, the ONLYOFFICE plugin, the Wine x64 ZIP and SHA-256 checksums. ONLYOFFICE also needs the bridge and its connection settings. For Wine, exit the target bottle and follow the instructions in the extracted package. [Downloads](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.3) · [Wine guide](docs/wine.md#installation)
 
 ## Where your changes are
 

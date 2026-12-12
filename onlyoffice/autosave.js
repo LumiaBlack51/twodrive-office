@@ -20,12 +20,16 @@
             this.retryAt = 0;
             this.lastBytes = null;
             this.lastResult = null;
+            this.pendingFlush = null;
+            this.forceNext = false;
         }
         start(dirty = true) {
             this.generation++;
             this.enabled = true;
             this.lastBytes = null;
             this.lastResult = null;
+            this.pendingFlush = null;
+            this.forceNext = false;
             this.failures = this.retryAt = 0;
             if (dirty) this.changed();
             else { this.savedRevision = this.revision; this.firstChange = this.dueAt = null; }
@@ -34,6 +38,8 @@
             this.generation++;
             this.enabled = false;
             this.firstChange = this.dueAt = null;
+            this.pendingFlush = null;
+            this.forceNext = false;
         }
         changed() {
             if (!this.enabled) return;
@@ -42,12 +48,23 @@
             if (this.firstChange === null) this.firstChange = now;
             this.dueAt = Math.min(now + 1000, this.firstChange + 5000);
         }
+        saveNow(flush) {
+            if (!this.enabled) return;
+            this.changed();
+            this.pendingFlush = flush;
+            if (this.busy) {
+                this.forceNext = true;
+                return;
+            }
+            return this.tick(true);
+        }
         async tick(force = false) {
             if (!this.enabled || this.busy) return;
             const now = this.now();
             if (!force && (this.dueAt === null || now < Math.max(this.dueAt, this.retryAt))) return;
             const generation = this.generation, revision = this.revision;
             this.busy = true;
+            let flushing = false;
             try {
                 this.report("正在保存当前内容…");
                 const bytes = await this.exportDocument();
@@ -55,10 +72,18 @@
                 if (!(bytes instanceof ArrayBuffer) || !bytes.byteLength) throw new Error("编辑器返回的导出文件为空");
                 const result = equalBytes(this.lastBytes, bytes) ? this.lastResult : await this.writeDocument(bytes);
                 if (!this.enabled || generation !== this.generation) return;
-                const message = this.didSave(bytes, result);
+                let message = this.didSave(bytes, result);
                 this.lastBytes = bytes;
                 this.lastResult = result;
                 this.savedRevision = revision;
+                // didSave may discover newer edits even without a change event.
+                // Retain the click across retries until the latest revision is committed.
+                if (this.pendingFlush && this.revision === revision) {
+                    flushing = true;
+                    message = await this.pendingFlush();
+                    if (!this.enabled || generation !== this.generation) return;
+                    if (this.revision === revision) this.pendingFlush = null;
+                }
                 this.failures = this.retryAt = 0;
                 if (this.revision === revision) this.firstChange = this.dueAt = null;
                 else { this.firstChange = this.now(); this.dueAt = this.now() + 1000; }
@@ -67,9 +92,13 @@
                 if (!this.enabled || generation !== this.generation) return;
                 this.failures++;
                 this.retryAt = this.now() + Math.min(30000, 1000 * (2 ** Math.min(this.failures, 5)));
-                this.report("保存失败，修改仍待保存：" + error.message);
+                this.report((flushing ? "本地版本已保留；提交 TwoDrive 失败：" : "保存失败，修改仍待保存：") + error.message);
             } finally {
                 this.busy = false;
+                if (this.forceNext) {
+                    this.forceNext = false;
+                    await this.tick(true);
+                }
             }
         }
     }

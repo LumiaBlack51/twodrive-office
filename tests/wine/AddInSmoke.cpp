@@ -9,6 +9,10 @@ struct FakeDispatch : IDispatch {
   ULONG refs = 1;
   long alerts = -1;
   int exports = 0, deferred = 0, nativeSaves = 0;
+  int invalidations = 0;
+  std::wstring fileName = L"Synthetic.docx";
+  IDispatch *activeDocument = nullptr;
+  std::vector<IDispatch *> documents;
   HRESULT exportError = DISP_E_EXCEPTION;
   std::vector<std::wstring> names;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
@@ -38,6 +42,21 @@ struct FakeDispatch : IDispatch {
   HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS *params,
                                    VARIANT *result, EXCEPINFO *info, UINT *) override {
     auto name = names.at(id - 1);
+    if (name == L"Documents" || name == L"Item" || name == L"ActiveDocument") {
+      IDispatch *object = this;
+      if (name == L"Item") object = documents.at(params->rgvarg[0].lVal - 1);
+      if (name == L"ActiveDocument") object = activeDocument;
+      result->vt = VT_DISPATCH;
+      result->pdispVal = object;
+      if (object) object->AddRef();
+      return S_OK;
+    }
+    if (name == L"Count") {
+      result->vt = VT_I4;
+      result->lVal = (long)documents.size();
+      return S_OK;
+    }
+    if (name == L"Invalidate") { ++invalidations; return S_OK; }
     if (name == L"WordOpenXML") {
       ++exports;
       if (exportError == DISP_E_EXCEPTION) {
@@ -52,7 +71,7 @@ struct FakeDispatch : IDispatch {
     }
     if (name == L"Path" || name == L"FullName" || name == L"Name") {
       result->vt = VT_BSTR;
-      result->bstrVal = SysAllocString(name == L"Path" ? L"" : L"Synthetic.docx");
+      result->bstrVal = SysAllocString(name == L"Path" ? L"" : fileName.c_str());
     } else {
       result->vt = VT_I4;
       result->lVal = name == L"ProtectionType" ? -1 : name == L"DisplayAlerts" ? alerts : 0;
@@ -61,7 +80,58 @@ struct FakeDispatch : IDispatch {
   }
 };
 struct AddInSmoke {
+  static void checkStatus(bool reverse) {
+    FakeDispatch app, ribbon, a, b;
+    a.fileName = L"A.docx";
+    b.fileName = L"B.docx";
+    app.documents = {&a, &b};
+    if (reverse) std::reverse(app.documents.begin(), app.documents.end());
+    app.activeDocument = &a;
+    AddIn addin;
+    addin.app = D(&app); addin.ribbon = D(&ribbon);
+    addin.host = L"Word"; addin.settingsReady = true;
+    for (auto doc : app.documents) {
+      auto &record = addin.records[D(doc).key()];
+      record.identity = D(doc);
+      record.session = "offline";
+      record.lastHeartbeat = GetTickCount64();
+      record.due = GetTickCount64() + 180000;
+      record.transfer = std::make_unique<SnapshotTransfer>();
+      record.transfer->thread = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+      record.transfer->native = true;
+      if (doc == &a)
+        record.transfer->error = std::make_exception_ptr(std::runtime_error("A failed"));
+    }
+    auto statusFor = [&](IDispatch *doc) {
+      app.activeDocument = doc;
+      V result;
+      check(addin.Invoke(13, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, nullptr, &result, nullptr, nullptr));
+      return result.str();
+    };
+    addin.window = HWND_MESSAGE; // Satisfy the poll guard without creating a window.
+    addin.poll();
+    for (auto &entry : addin.records) entry.second.session.clear(); // No HTTP on teardown.
+    addin.window = nullptr;
+    require(ribbon.invalidations == 1, "Missing ribbon refresh");
+    require(statusFor(&a) == L"A failed", "A lost its own failure");
+    require(statusFor(&b).find(L"已保存至 TwoDrive") != std::wstring::npos, "B lost its own success");
+    require(statusFor(&a) == L"A failed", "Selecting B changed A's status");
+    require(statusFor(nullptr) == L"等待打开 TwoDrive 文档", "No active document leaked a status");
+    app.activeDocument = &b;
+    DISPPARAMS pause{};
+    check(addin.Invoke(10, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &pause, nullptr, nullptr, nullptr));
+    require(statusFor(&b).find(L"暂停") != std::wstring::npos && statusFor(&a) == L"A failed",
+            "Pausing a document changed another document's status");
+    app.documents.clear();
+    addin.window = HWND_MESSAGE;
+    addin.poll();
+    addin.window = nullptr;
+    require(addin.records.empty() && statusFor(&a) == L"等待打开 TwoDrive 文档",
+            "A closed document leaked its status");
+  }
   static void run() {
+    checkStatus(false);
+    checkStatus(true);
     Record pacing;
     pacing.dirtySince = 1000; pacing.due = 181000;
     require(!pacing.timerCaptureDue(1500, true), "Captured during a burst of input");
@@ -126,6 +196,7 @@ struct AddInSmoke {
     addin.closing.clear();
     addin.busy = false;
     addin.app = D(&application); addin.host = L"Word"; addin.settingsReady = true;
+    application.activeDocument = &document;
     auto &record = addin.records[doc.key()];
     record.identity = doc; record.session = "synthetic-session";
     record.lastHeartbeat = GetTickCount64(); record.due = GetTickCount64() + 180000;
@@ -163,7 +234,8 @@ struct AddInSmoke {
     record.paused = false; record.lastCaptureAttempt = 0;
     addin.event(1, &params);
     require(cancelled == VARIANT_FALSE && record.paused, "Serializer failure trapped the user's close request");
-    require(addin.status.find("800a1066") != std::string::npos, "Close lost detailed failure status");
+    require(D(static_cast<Ext *>(&addin)).str(L"Status").find(L"800a1066") != std::wstring::npos,
+            "Close lost detailed failure status");
     before = document.exports;
     cancelled = VARIANT_TRUE; // Never override another add-in/user's cancellation.
     addin.event(1, &params);
@@ -176,7 +248,7 @@ struct AddInSmoke {
     before = document.exports;
     addin.process(doc);
     require(document.exports == before, "Failed capture was retried before five seconds");
-    puts("PASS COM exception details, paused export, retained revision, native close and retry pacing");
+    puts("PASS per-document ribbon status, COM errors, paused export, retained revision, native close and retry pacing");
   }
 };
 int main() {

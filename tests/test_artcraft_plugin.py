@@ -171,19 +171,157 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(state.error)
         self.assertTrue(state.manifest.exists())
 
-    def test_revert_to_published_content_supersedes_pending_newer_revision(self):
+    def revert_before_deadline(self):
         self.enable()
         self.runtime.tick()
         self.now = 5
         self.runtime.tick()
+        state = self.state()
         original = self.source.read_bytes()
+        self.assertEqual(state.plan.target.read_bytes(), original)
         self.source.write_bytes(package(text="B"))
         self.runtime.tick()
+        self.assertEqual(state.record.blob.read_bytes(), self.source.read_bytes())
         self.source.write_bytes(original)
+        return state
+
+    def test_revert_to_published_content_supersedes_pending_newer_revision(self):
+        state = self.revert_before_deadline()
+        before = fingerprint(state.plan.target)
         self.runtime.tick()
         self.now = 10
         self.runtime.tick()
-        self.assertEqual(self.state().plan.target.read_bytes(), original)
+        self.assertEqual(state.plan.target.read_bytes(), self.source.read_bytes())
+        self.assertEqual(fingerprint(state.plan.target), before)
+        self.assertFalse(self.command("status")["result"]["pending"])
+        self.assertFalse(state.error)
+        self.assertIsNone(state.record.blob)
+        self.assertFalse(state.record.manifest.exists())
+        self.assertFalse(state.manifest.exists())
+        for directory in (state.directory, state.record.directory):
+            self.assertFalse(list(directory.glob("*.document")))
+        self.command("pause")
+        self.runtime.tick()
+        self.assertFalse(self.runtime.manager().retired)
+        self.runtime.shutdown()
+        other = plugin.Copies(self.settings, root=self.root / "revisions")
+        self.addCleanup(other.shutdown)
+        reopened = other.enable(self.info(), "wordcraft", str(self.settings.copy_directory), 5)
+        self.assertEqual(reopened.plan.target, state.plan.target)
+
+    def test_revert_keeps_both_revisions_until_mount_and_target_verified(self):
+        state = self.revert_before_deadline()
+        before = fingerprint(state.plan.target)
+        self.now = 10
+        with patch.object(Settings, "check_mount", side_effect=SaveError("offline")):
+            self.runtime.tick()
+            self.assertIn("offline", state.error)
+            self.assertEqual(state.record.blob.read_bytes(), package(text="B"))
+            self.assertEqual(state.blob.read_bytes(), self.source.read_bytes())
+        # Even an unchanged fingerprint cannot stand in for the actual bytes.
+        with patch.object(plugin, "saved_snapshot", return_value=(package(text="external"), before)):
+            self.runtime.tick()
+            self.assertTrue(state.error)
+            self.assertTrue(state.record.manifest.exists())
+            self.assertTrue(state.manifest.exists())
+        self.runtime.tick()
+        self.assertFalse(self.command("status")["result"]["pending"])
+        self.assertEqual(fingerprint(state.plan.target), before)
+
+    def test_revert_target_conflict_preserves_recovery_on_close(self):
+        state = self.revert_before_deadline()
+        external = package(text="external")
+        state.plan.target.write_bytes(external)
+        self.runtime.shutdown()
+        self.assertTrue(state.error)
+        self.assertEqual(state.plan.target.read_bytes(), external)
+        self.assertEqual(state.record.blob.read_bytes(), package(text="B"))
+        self.assertEqual(state.blob.read_bytes(), self.source.read_bytes())
+        self.assertTrue(state.record.manifest.exists())
+        self.assertTrue(state.manifest.exists())
+
+    def test_revert_cannot_discard_replaced_queue_manifest(self):
+        state = self.revert_before_deadline()
+        unrelated = json.loads(state.record.manifest.read_text())
+        unrelated["blob"] = "a" * 64 + ".document"
+        state.record.manifest.write_text(json.dumps(unrelated))
+        self.runtime.shutdown()
+        self.assertTrue(state.error)
+        self.assertEqual(json.loads(state.record.manifest.read_text()), unrelated)
+        self.assertEqual(state.record.blob.read_bytes(), package(text="B"))
+        self.assertTrue(state.manifest.exists())
+
+    def test_revert_preserves_unregistered_recovery_data_on_close(self):
+        state = self.revert_before_deadline()
+        orphan = state.directory / ("a" * 64 + ".document")
+        orphan.write_bytes(package(text="interrupted"))
+        self.command("pause")
+        self.runtime.tick()
+        self.assertEqual(orphan.read_bytes(), package(text="interrupted"))
+        self.assertTrue(self.command("status")["result"]["pending"])
+        self.assertIn(state, self.runtime.manager().retired)
+        self.assertFalse(state.record.manifest.exists())
+        self.assertFalse(state.manifest.exists())
+        self.assertEqual(self.runtime.manager().pending()[0]["label"], "修订写入中断")
+
+    def test_revert_preserves_mismatched_unregistered_blob(self):
+        state = self.revert_before_deadline()
+        orphan = state.directory / (state.published + ".document")
+        orphan.write_bytes(package(text="interrupted"))
+        self.now = 10
+        self.runtime.tick()
+        self.assertIn("校验失败", state.error)
+        self.assertEqual(orphan.read_bytes(), package(text="interrupted"))
+        self.assertEqual(state.record.blob.read_bytes(), package(text="B"))
+        self.assertEqual(state.plan.target.read_bytes(), self.source.read_bytes())
+
+    def test_failed_revert_capture_cannot_publish_obsolete_queue(self):
+        state = self.revert_before_deadline()
+        self.now = 10
+        with patch.object(plugin, "durable_replace", side_effect=OSError("disk full")):
+            self.runtime.tick()
+            self.assertIn("disk full", state.error)
+            self.assertEqual(state.plan.target.read_bytes(), self.source.read_bytes())
+            self.assertTrue(state.record.manifest.exists())
+        self.runtime.tick()
+        self.assertFalse(self.command("status")["result"]["pending"])
+
+    def test_revert_without_a_queue_entry_after_offline_xlsx_capture(self):
+        self.source = self.root / "sheet.xlsx"
+        original = package("xlsx")
+        self.source.write_bytes(original)
+        manager = self.runtime.manager()
+        state = manager.enable(self.info(), "gridcraft", str(self.settings.copy_directory), 5)
+        manager.tick()
+        self.now = 5
+        manager.tick()
+        before = fingerprint(state.plan.target)
+        with patch.object(Settings, "check_mount", side_effect=SaveError("offline")):
+            self.source.write_bytes(package("xlsx", "B"))
+            manager.tick()
+            self.assertTrue(state.manifest.exists())
+            self.assertIsNone(state.record.blob)
+            self.source.write_bytes(original)
+            manager.tick()
+            self.assertTrue(state.manifest.exists())
+            self.assertIn("offline", state.error)
+        manager.tick()
+        self.assertFalse(manager.status("doc-1")["pending"])
+        self.assertFalse(state.error)
+        self.assertEqual(fingerprint(state.plan.target), before)
+
+    def test_damaged_offline_capture_cannot_enter_queue(self):
+        self.enable()
+        state = self.state()
+        with patch.object(Settings, "check_mount", side_effect=SaveError("offline")):
+            self.runtime.tick()
+        state.blob.write_bytes(package(text="damaged"))
+        self.runtime.shutdown()
+        self.assertTrue(state.error)
+        self.assertTrue(state.manifest.exists())
+        self.assertEqual(state.blob.read_bytes(), package(text="damaged"))
+        self.assertFalse(state.plan.target.exists())
+        self.assertIsNone(state.record.blob)
 
     def test_local_persistence_failure_retries_same_source(self):
         self.enable()

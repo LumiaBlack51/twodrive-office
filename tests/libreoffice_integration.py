@@ -122,6 +122,20 @@ def main():
                     print((temp / "soffice.log").read_text(), flush=True)
                     raise
                 print("PASS automatic enable + real modify event + UI callback + in-place save", flush=True)
+                # An explicit native save supersedes the previous local snapshot.
+                # Undoing it must persist the reverted content before clearing dirty.
+                doc.Text.String = "undo-baseline"
+                wait_until(lambda: not doc.isModified(), "baseline did not stage")
+                doc.Text.insertString(doc.Text.End, "-explicit", False)
+                doc.store()
+                assert contains(source, "undo-baseline-explicit")
+                assert doc.UndoManager.isUndoPossible()
+                doc.UndoManager.undo()
+                assert doc.Text.String == "undo-baseline", doc.Text.String
+                wait_until(lambda: not doc.isModified() and contains(source, "undo-baseline")
+                           and not contains(source, "undo-baseline-explicit"),
+                           "undo after native save was never published")
+                print("PASS Writer undo after explicit save reaches the original", flush=True)
                 dispatcher.dispatch(url, ())
                 doc.Text.String = "disabled-edit"
                 time.sleep(1.5)
@@ -234,6 +248,7 @@ def main():
                         state.enabled = False
                         other.dispose()
                 doc.dispose()
+                assert not desktop.getComponents().createEnumeration().hasMoreElements(), "Test document still open"
             finally:
                 if desktop:
                     try:
@@ -241,7 +256,9 @@ def main():
                     except Exception:
                         pass
                 try:
-                    process.wait(timeout=10)
+                    exit_code = process.wait(timeout=10)
+                    assert exit_code == 0, f"Headless LibreOffice exited with {exit_code}"
+                    print("PASS headless LibreOffice exited naturally", flush=True)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGTERM)
                     try:
@@ -249,6 +266,7 @@ def main():
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=5)
+                    raise AssertionError("Headless editor required forced cleanup")
         print("All test state removed; normal profiles and real TwoDrive mount untouched.", flush=True)
 
 

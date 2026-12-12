@@ -23,10 +23,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .bridge import MAX_CONTENT, validate_document
-from .local_save import LocalSaveQueue, durable_replace, state_directory
+from .local_save import LocalSaveQueue, durable_replace, read_verified_blob, state_directory
 from .policy import Settings, SaveError, SavePlan, check_source, fingerprint, normalized, plan_save, within
 
-VERSION = "0.2.0-preview.2"
+VERSION = "0.2.0-preview.3"
 APPS = {"wordcraft": {"docx", "odt"}, "gridcraft": {"xlsx", "ods"}, "deckcraft": {"pptx", "odp"}}
 MAX_LINE = 2 * 1024 * 1024
 MAX_DOCUMENTS = 100
@@ -127,12 +127,35 @@ class CopySession:
         binding = self.directory / "session.json"
         if not binding.exists():
             durable_replace(binding, json.dumps(data, ensure_ascii=False).encode())
-        durable_replace(blob, content)
+        if blob.exists():
+            read_verified_blob(blob)
+        else:
+            durable_replace(blob, content)
         durable_replace(self.manifest, json.dumps(data, ensure_ascii=False).encode())
         self.captured = digest
         self.last_source = current
         if old and old != blob:
             old.unlink(missing_ok=True)
+
+    def _resolve_revert(self):
+        # A → B → A: do not rewrite A or let the older B reach the mount.
+        content, current = saved_snapshot(self.plan.target)
+        if current != self.record.expected or hashlib.sha256(content).hexdigest() != self.published:
+            raise SaveError("目标副本与已提交版本不符，已保留本地修订")
+        del content
+        for manifest, blob in ((self.manifest, self.blob), (self.record.manifest, self.record.blob)):
+            if blob is None and not manifest.exists():
+                continue
+            data = json.loads(manifest.read_text())
+            if (not isinstance(data, dict) or blob is None or data.get("blob") != blob.name
+                    or data.get("target") != str(self.plan.target)
+                    or data.get("expected") != list(current)
+                    or data.get("mount_root") != str(self.record.settings.mount_root)):
+                raise SaveError("保留修订清单与会话不符，数据未删除")
+            read_verified_blob(blob)
+        self.record.validate()
+        if self.record.blob:
+            self.record.native_saved(verified=current)
 
     def tick(self):
         if not self.closed or self.final_capture:
@@ -146,20 +169,26 @@ class CopySession:
                 # is durable. Keep retrying; a later tick must not hide failure
                 # and sweep a complete blob whose manifest write was interrupted.
         try:
+            if self.capture_error:
+                # A newer save may have superseded the queued revision.
+                raise SaveError(self.capture_error)
             self.record.validate()  # Mount, destination and conflicts on every attempt.
-            if self.blob and self.captured != self.published:
-                queued = self.record.blob
-                if queued is None or queued.stem != self.captured:
-                    self.record.stage(self.blob.read_bytes())
-                self.record.publish(force=self.force or self.closed)
-                if self.record.error:
-                    raise SaveError(self.record.error)
+            if self.blob:
+                if self.captured == self.published:
+                    self._resolve_revert()
+                else:
+                    queued = self.record.blob
+                    if queued is None or queued.stem != self.captured:
+                        self.record.stage(read_verified_blob(self.blob))
+                    self.record.publish(force=self.force or self.closed)
+                    if self.record.error:
+                        raise SaveError(self.record.error)
                 if self.record.blob is None:
                     self.published = self.captured
                     self.manifest.unlink(missing_ok=True)
                     self.blob.unlink(missing_ok=True)
                     self.captured = ""
-            self.error = self.capture_error
+            self.error = ""
         except (SaveError, OSError, ValueError) as exc:
             self.error = str(exc)
         self.force = False

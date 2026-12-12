@@ -39,7 +39,7 @@ python3 -m twodrive_office.cli configure --sync-interval 180
 
 1. **查看已有修订。** 在源码目录运行 `python3 -m twodrive_office.cli pending`，只读列出目标和本地内容路径。完整修订默认位于 `~/.local/state/twodrive-office/pending`，遵循 `XDG_STATE_HOME`。清理缓存时请保留这个目录。
 2. **确认挂载并正常关闭办公软件。** 运行 `python3 -m twodrive_office.cli status` 检查挂载。存在崩溃遗留修订时，对应目标会拒绝开启新会话，以免旧内容覆盖恢复结果。
-3. **重试提交。** 运行 `python3 -m twodrive_office.cli recover`，再用 `pending` 查看剩余项目。若目标已被其他程序修改，保留队列中的原件，将完整的 `.document` 复制到挂载目录外，以对应扩展名另存并比较，再决定保留哪一版。
+3. **重试提交。** 运行 `python3 -m twodrive_office.cli recover`，命令会分别列出已提交、因挂载根不同而跳过、其他未完成的数量。还有跳过或未完成的修订时，命令返回非零退出码。用 `pending` 查看剩余项目。切换过挂载目录时，先确认原挂载位置和账号，再用原配置恢复。正文校验失败时，请保留清单和正文，不要用它覆盖现有文件。若目标已被其他程序修改，保留队列中的原件，将完整的 `.document` 复制到挂载目录外，以对应扩展名另存并比较，再决定保留哪一版。
 
 提交前会重新核对挂载、目标位置和外部修改。失败的提交会保留已暂存的版本。成功写入挂载后，TwoDrive 继续处理云端上传。[查看 TwoDrive 传输状态](https://github.com/LumiaBlack51/twodrive/blob/main/doc/usage.zh-CN.md)
 

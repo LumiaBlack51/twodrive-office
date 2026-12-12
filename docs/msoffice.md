@@ -1,6 +1,6 @@
 # Microsoft Office Windows preview
 
-**Source preview · assembly 0.4.0.0.** This native Windows add-in requires a production TwoDrive Development CFAPI root bound to your account. The installer checks the root identity before changing registration. Build the add-in on Windows with the steps below. The Linux release assets cover other editors.
+**Source preview · assembly 0.4.0.0, file version 0.4.0.1.** This native Windows add-in requires a production TwoDrive Development CFAPI root bound to your account. The installer checks the root identity before changing registration. Build the add-in on Windows with the steps below. The Linux release assets cover other editors.
 
 The add-in saves existing named DOCX/XLSX/PPTX documents inside its configured root
 using each editor's own Save operation, normally every 30 seconds. It runs on the
@@ -18,6 +18,11 @@ cannot classify encryption; an existing unencrypted PPTX package is required.
 Unknown object-model capability fails closed. Simultaneous unrelated local
 writers are not a supported coauthoring scenario; metadata changes stop automatic
 overwrites, but this is not an atomic filesystem comparison-and-swap guarantee.
+
+An unexpected disk change pauses saving, even if Office still reports the
+document as saved. Only a save confirmed by this controller advances the
+baseline. A manual save outside the controller can also trigger the pause.
+Keep unsaved edits, compare versions and reopen the intended version.
 
 ## Build and install
 

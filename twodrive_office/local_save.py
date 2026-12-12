@@ -40,6 +40,13 @@ def durable_replace(path: Path, content: bytes):
             os.unlink(name)
 
 
+def read_verified_blob(path: Path) -> bytes:
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() + ".document" != path.name:
+        raise SaveError("暂存正文校验失败，已保留恢复数据")
+    return content
+
+
 class LocalRevision:
     def __init__(self, settings, plan, expected, root, clock=time.monotonic):
         self.settings, self.plan, self.expected = settings, plan, expected
@@ -69,12 +76,19 @@ class LocalRevision:
         if fingerprint(self.plan.target) != self.expected:
             raise SaveError("目标文件被其他程序修改；本地待同步版本已保留")
 
+    def verify_blob(self):
+        return read_verified_blob(self.blob)
+
     def stage(self, content):
         with self.lock:
+            if self.closed:
+                raise SaveError("自动保存会话已结束，请重新开启")
             self.validate()
             old = self.blob
             blob = self.directory / (hashlib.sha256(content).hexdigest() + ".document")
-            if not blob.exists():
+            if blob.exists():
+                read_verified_blob(blob)
+            else:
                 durable_replace(blob, content)
             data = {"target": str(self.plan.target), "in_place": self.plan.in_place,
                     "extension": self.plan.extension, "expected": self.expected,
@@ -96,11 +110,16 @@ class LocalRevision:
             if not force and now < max(self.due_at, self.retry_at):
                 return
             try:
+                # Closed revisions may still be published by recovery, but
+                # only while this queue holds the destination lock.
+                if self.guard.closed:
+                    raise SaveError("自动保存会话已结束，请重新开启")
                 self.validate()
+                content = self.verify_blob()
                 if self.writer:
                     self.expected = self.writer()
                 else:
-                    self.expected = atomic_write(self.settings, self.plan, self.blob.read_bytes(), self.expected)
+                    self.expected = atomic_write(self.settings, self.plan, content, self.expected)
                 # Removing the manifest first makes an interruption harmless:
                 # no acknowledged local revision is discarded before publication.
                 self.manifest.unlink()
@@ -116,7 +135,9 @@ class LocalRevision:
                     raise
 
     def release(self):
-        self.guard.close()
+        with self.lock:
+            self.closed = True
+            self.guard.close()
 
     def __del__(self):
         if hasattr(self, "guard"):
@@ -125,6 +146,8 @@ class LocalRevision:
     def native_saved(self, verified=None):
         """An editor's successful explicit Save supersedes its staged revision."""
         with self.lock:
+            if self.closed:
+                raise SaveError("自动保存会话已结束，请重新开启")
             self.manifest.unlink(missing_ok=True)
             if self.blob:
                 self.blob.unlink(missing_ok=True)
@@ -141,6 +164,7 @@ class LocalSaveQueue:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.records = []
         self.unavailable = set()
+        self.foreign = set()
         self.lock = threading.RLock()
         self.recover()
 
@@ -149,27 +173,30 @@ class LocalSaveQueue:
             if any(record.manifest == manifest for record in self.records):
                 continue
             record = None
+            self.unavailable.discard(manifest)
+            self.foreign.discard(manifest)
             try:
                 data = json.loads(manifest.read_text())
                 if data["mount_root"] != str(self.settings.mount_root):
+                    self.foreign.add(manifest)
                     continue
                 plan = SavePlan(Path(data["target"]), data["in_place"], data["extension"])
                 expected = tuple(data["expected"]) if data["expected"] is not None else None
                 record = LocalRevision(self.settings, plan, expected, self.root, self.clock)
-                if record.directory != manifest.parent:
+                # Until flock was acquired another editor could replace the
+                # manifest. Never publish or unlink a different revision.
+                if record.directory != manifest.parent or json.loads(manifest.read_text()) != data:
                     raise ValueError("mismatched revision identity")
                 name = data["blob"]
                 if len(name) != 73 or not name.endswith(".document") or any(c not in "0123456789abcdef" for c in name[:64]):
                     raise ValueError("invalid local revision")
                 record.blob = record.directory / name
-                if hashlib.sha256(record.blob.read_bytes()).hexdigest() != name[:64]:
-                    raise ValueError("damaged local revision")
+                record.verify_blob()
                 # An editor may already have loaded the old mount contents.
                 # Do not publish a crash-recovered revision behind that model.
                 # Recovery is permitted only after all editors have exited.
                 record.closed, record.recovered, record.due_at = True, True, float("inf")
                 self.records.append(record)
-                self.unavailable.discard(manifest)
             except (KeyError, TypeError, ValueError, OSError, SaveError):
                 if record:
                     record.release()
@@ -206,7 +233,16 @@ class LocalSaveQueue:
 
     def pending(self):
         with self.lock:
-            return any(record.blob for record in self.records) or any(path.exists() for path in self.unavailable)
+            return any(record.blob for record in self.records) or any(
+                path.exists() for path in self.unavailable | self.foreign)
+
+    def recovery_counts(self):
+        """Count manifests once, including revisions we cannot open here."""
+        with self.lock:
+            remaining = set(self.root.glob("*/pending.json"))
+            remaining.update(record.manifest for record in self.records if record.blob)
+            skipped = remaining & self.foreign
+            return len(skipped), len(remaining - skipped)
 
     def allow_recovery(self):
         """Caller must establish that no editor has an old model open."""

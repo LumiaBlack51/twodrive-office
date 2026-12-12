@@ -29,6 +29,14 @@ namespace TwoDrive.Office
             public Stamp Expected;
             public DateTime Due;
             public bool Paused, Failed, Eligible;
+
+            public bool CheckStamp(Stamp current)
+            {
+                if (Expected.Equals(current)) return true;
+                Paused = true;
+                Status = "磁盘文件已变化，自动保存已暂停，请核对版本后重新打开文档";
+                return false;
+            }
         }
         readonly Dictionary<string, Session> sessions = new Dictionary<string, Session>();
         readonly IRootGuard guard;
@@ -109,9 +117,11 @@ namespace TwoDrive.Office
                     state.Due = now + interval;
                     state.Eligible = document.Eligible;
                 }
+                // Office's clean flag says nothing about external writes. Only
+                // a confirmed Save below may advance this session's baseline.
+                if (!state.CheckStamp(stamp)) return;
                 if (document.Saved)
                 {
-                    state.Expected = stamp;
                     state.Due = now + interval;
                     if (state.Failed)
                         state.Status = "此文档当前没有待保存修改";
@@ -128,13 +138,10 @@ namespace TwoDrive.Office
                     state.Status = "此文档暂不支持自动保存，请手动保存";
                     return;
                 }
-                if (!state.Expected.Equals(stamp))
-                    throw new IOException("磁盘文件已被其他程序修改；请检查后手动保存");
                 // Repeat immediately before the native Save; no export/format
                 // conversion and never assign Office's Saved property ourselves.
                 guard.Validate(path);
-                if (!Stamp.Read(path).Equals(state.Expected))
-                    throw new IOException("保存目标发生变化");
+                if (!state.CheckStamp(Stamp.Read(path))) return;
                 document.Save();
                 if (!document.Saved) throw new IOException("Office 尚未确认保存完成");
                 state.Expected = Stamp.Read(path);

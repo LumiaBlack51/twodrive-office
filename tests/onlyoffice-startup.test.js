@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const {AutoSave} = require("../onlyoffice/autosave.js");
 
 async function startup({source = "/mount/deck.pptx", inPlace = true, failure = null, beacon = null,
-    expireSession = false, reopenFailure = null} = {}) {
+    expireSession = false, reopenFailure = null, onSave = null} = {}) {
     const controls = new Map(), calls = [], events = {}, timers = [];
     let engine;
     function control(id) {
@@ -19,18 +19,26 @@ async function startup({source = "/mount/deck.pptx", inPlace = true, failure = n
     }
     const plugin = {info: {editorType: "slide"}, guid: "test-guid", attachEvent(name, callback) { events[name] = callback; },
         attachToolbarMenuClickEvent() {}, executeMethod() {}};
+    const editor = {binary: "PPTY;v1;1;MQ==", isDocumentModified: () => false,
+        asc_nativeGetFile() { return this.binary; }};
     const window = {Asc: {plugin}, TWODRIVE_BRIDGE: {url: "http://127.0.0.1:19836", token: "test-token"},
-        parent: {AscDesktopEditor: {LocalFileGetSaved: () => !!source, LocalFileGetSourcePath: () => source},
-            Asc: {editor: {isDocumentModified: () => false}}},
+        parent: {AscDesktopEditor: {LocalFileGetSaved: () => !!source, LocalFileGetSourcePath: () => source,
+            isFileCrypt: () => false}, AscCommon: {}, Asc: {editor}},
+        TwoDriveNativeState: {markSaved: (_, binary) => binary === editor.binary ? "saved" : "pending"},
         TwoDriveAutoSave: {AutoSave: class extends AutoSave { constructor(...args) { super(...args); engine = this; } }},
         navigator: beacon ? {sendBeacon: beacon} : undefined,
         addEventListener(name, callback) { events[name] = callback; }};
     vm.runInNewContext(readFileSync(join(__dirname, "../onlyoffice/plugin.js"), "utf8"), {
         window, document: {getElementById: control}, crypto: {randomUUID: () => "document-id"},
-        URL, AbortSignal, Event, setInterval(callback) { timers.push(callback); return timers.length; }, clearInterval() {},
+        URL, AbortSignal, Event, TextEncoder, TextDecoder, atob,
+        setInterval(callback) { timers.push(callback); return timers.length; }, clearInterval() {},
         async fetch(url, options) {
             const path = new URL(url).pathname;
             calls.push({path, method: options.method || "GET"});
+            if (onSave && (path.endsWith("/snapshot") || path.endsWith("/flush"))) {
+                const data = await onSave(path, options.body);
+                return {ok: !data.error, json: async () => data};
+            }
             if (expireSession && path === "/sessions/session-id" && !options.method) {
                 expireSession = false;
                 return {ok: false, json: async () => ({error: "session_closed"})};
@@ -45,8 +53,115 @@ async function startup({source = "/mount/deck.pptx", inPlace = true, failure = n
     });
     plugin.init();
     await new Promise(setImmediate);
-    return {controls, calls, events, timers, engine};
+    return {controls, calls, events, timers, engine, editor};
 }
+
+const staged = {status: "saved_local", target: "/mount/deck.pptx", cloud_status: "pending_interval"};
+const published = {...staged, cloud_status: "managed_by_twodrive"};
+
+test("Save Now clicks during a snapshot flush only the newest acknowledged version", async () => {
+    const writes = [], publications = [];
+    let release;
+    const state = await startup({onSave: async (path, body) => {
+        if (path.endsWith("/flush")) {
+            publications.push(writes.at(-1));
+            return published;
+        }
+        writes.push(JSON.parse(new TextDecoder().decode(body)).binary);
+        if (writes.length === 1) await new Promise(resolve => { release = resolve; });
+        return staged;
+    }});
+    let now = 0;
+    state.engine.now = () => now;
+    state.engine.changed();
+    now = 1001;
+    const first = state.timers[0]();
+    await new Promise(setImmediate);
+    const click = state.controls.get("save-now").listeners.click;
+    state.editor.binary = "PPTY;v1;1;Mg==";
+    await click();
+    await click();
+    assert.deepEqual(publications, []);
+    release();
+    await first;
+    now += 1200;
+    await state.timers[0]();
+    assert.deepEqual(writes, ["PPTY;v1;1;MQ==", state.editor.binary]);
+    assert.deepEqual(publications, [state.editor.binary]);
+    assert.match(state.controls.get("status").textContent, /已提交/);
+    state.engine.changed();
+    now += 1200;
+    await state.timers[0]();
+    assert.equal(publications.length, 1, "ordinary saves do not inherit the click");
+});
+
+test("Save Now survives failed staging and failed flush without claiming success", async () => {
+    let attempts = 0, flushes = 0, now = 0;
+    const state = await startup({onSave: async path => {
+        if (path.endsWith("/flush")) return ++flushes === 1 ? {error: "offline"} : published;
+        return ++attempts === 1 ? {error: "disk full"} : staged;
+    }});
+    state.engine.now = () => now;
+    await state.controls.get("save-now").listeners.click();
+    assert.equal(flushes, 0);
+    assert.match(state.controls.get("status").textContent, /disk full/);
+    now += 2000;
+    await state.timers[0]();
+    assert.equal(flushes, 1);
+    assert.match(state.controls.get("status").textContent, /提交 TwoDrive 失败.*offline/);
+    await state.timers[0]();
+    assert.equal(flushes, 1);
+    now += 4000;
+    await state.timers[0]();
+    assert.equal(flushes, 2);
+    assert.match(state.controls.get("status").textContent, /已提交/);
+});
+
+test("disabling cancels a queued Save Now before another session starts", async () => {
+    let release, attempts = 0;
+    const state = await startup({onSave: async () => {
+        if (++attempts === 1) await new Promise(resolve => { release = resolve; });
+        return staged;
+    }});
+    const first = state.engine.tick(true);
+    await new Promise(setImmediate);
+    await state.controls.get("save-now").listeners.click();
+    const enabled = state.controls.get("enabled");
+    enabled.checked = false;
+    enabled.dispatchEvent(new Event("change"));
+    await new Promise(setImmediate);
+    enabled.checked = true;
+    enabled.dispatchEvent(new Event("change"));
+    await new Promise(setImmediate);
+    release();
+    await first;
+    assert.equal(state.engine.enabled, true);
+    await state.engine.tick(true);
+    assert.equal(attempts, 2);
+    assert.equal(state.calls.some(c => c.path.endsWith("/flush")), false);
+});
+
+test("a previous session's delayed flush cannot update the new session's target or status", async () => {
+    let release;
+    const state = await startup({onSave: async path => {
+        if (path.endsWith("/snapshot")) return staged;
+        return new Promise(resolve => { release = resolve; });
+    }});
+    const request = state.controls.get("save-now").listeners.click();
+    await new Promise(setImmediate);
+    const enabled = state.controls.get("enabled");
+    for (const checked of [false, true]) {
+        enabled.checked = checked;
+        enabled.dispatchEvent(new Event("change"));
+        await new Promise(setImmediate);
+    }
+    const target = state.controls.get("target").textContent;
+    const status = state.controls.get("status").textContent;
+    release(published);
+    await request;
+    assert.equal(state.controls.get("target").textContent, target);
+    assert.equal(state.controls.get("status").textContent, status);
+});
 
 test("TwoDrive startup enables an unchanged document without any snapshot writes", async () => {
     const state = await startup();
