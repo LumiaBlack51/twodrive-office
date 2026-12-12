@@ -101,6 +101,37 @@ class LibreOfficeEvents(unittest.TestCase):
     def event(self, name):
         self.manager.documentEventOccured(SimpleNamespace(EventName=name, Source=self.doc))
 
+    def run_timer(self, seconds):
+        deadline = self.now + seconds
+        callbacks = []
+
+        def sleep(delay):
+            self.now += delay
+            self.manager.running = self.now < deadline
+
+        def deliver(target, data):
+            callbacks.append(self.now)
+            target.notify(data)
+
+        self.adapter.time.sleep = sleep
+        self.manager.callback = SimpleNamespace(addCallback=deliver)
+        self.manager.queued, self.manager.running = False, True
+        self.manager.timer()
+        self.assertEqual(self.now, deadline)
+        return callbacks
+
+    def test_timer_skips_closed_original_awaiting_recovery(self):
+        self.edit(workbook(2))
+        self.tick()
+        self.mounted.return_value = False
+        self.event("OnPrepareUnload")
+        self.state.disposing(None)
+        self.mounted.return_value = True
+        self.assertEqual(len(self.run_timer(600)), 0)
+        self.assertTrue(self.manager.local_saves.pending())
+        self.assertEqual(self.original.read_bytes(), workbook(1))
+        self.assertEqual(self.state.local.blob.read_bytes(), workbook(2))
+
     def test_failed_close_releases_model_and_waits_for_recovery_after_restart(self):
         self.edit(workbook(2))
         self.tick()
@@ -175,9 +206,11 @@ class LibreOfficeEvents(unittest.TestCase):
         self.mounted.return_value = False
         self.state.disposing(None)
         self.assertTrue(record.manifest.exists())
+        self.assertEqual(self.run_timer(180), [record.due_at])
+        self.assertTrue(record.manifest.exists())
         self.mounted.return_value = True
-        self.now += 200
-        self.manager.notify(None)
+        retry_at = record.retry_at
+        self.assertEqual(self.run_timer(60), [retry_at])
         self.assertEqual(record.plan.target.read_bytes(), workbook(2))
         self.assertEqual(self.doc.path.read_bytes(), workbook(1))
         self.assertFalse(self.manager.local_saves.pending())

@@ -142,8 +142,8 @@ class Bridge:
                          data.get("copy_directory"))
         if plan.in_place and data.get("confirm_source") is not True:
             raise SaveError("请确认选择的原文件就是当前打开的文档")
-        self.prune()
         with self.lock:
+            self.prune()
             if any(s.plan.target == plan.target for s in self.sessions.values()):
                 raise SaveError("另一文档会话正在保存此目标")
             if len(self.sessions) >= 100:
@@ -161,11 +161,14 @@ class Bridge:
     def prune(self):
         now = time.monotonic()
         with self.lock:
-            expired = [key for key, session in self.sessions.items()
-                       if now - session.touched > 3600 and not session.lock.locked()]
-            retired = [self.sessions.pop(key) for key in expired]
-        for session in retired:
-            self._close_session(session)
+            for key, session in list(self.sessions.items()):
+                if now - session.touched <= 3600 or not session.lock.acquire(blocking=False):
+                    continue
+                try:
+                    if self.local_saves.try_retire(session.local, require_recovery=session.native_publish):
+                        del self.sessions[key]
+                finally:
+                    session.lock.release()
 
     def save(self, key: str, content: bytes, revision: int | None = None, *, snapshot_digest: str | None = None, defer=False):
         with self.lock:
@@ -254,18 +257,15 @@ class Bridge:
     def close(self, key):
         with self.lock:
             session = self.sessions.pop(key, None)
-        return self._close_session(session) if session else {"status": "disabled"}
-
-    def _close_session(self, session):
+        if not session:
+            return {"status": "disabled"}
         # The queue still owns the destination until the last write finishes.
         # Waiting here must not lock the session registry for other documents.
         with session.lock:
             if session.native_publish and session.local.blob:
                 # Native Save failed/Office disappeared. Preserve the
                 # revision until no editor can hold an older model.
-                session.local.closed = session.local.recovered = True
-                session.local.due_at = float("inf")
-                session.local.auto_publish = True
+                session.local.retire(require_recovery=True)
             else:
                 self.local_saves.close(session.local)
             return self.saved_result(session)

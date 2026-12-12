@@ -60,6 +60,11 @@ def stop_group(process):
                 pass
         return False
 
+    if process is globals().get('app') and process.poll() is not None:
+        # A helper may still be leaving after the verified window and launcher exit.
+        deadline = time.monotonic() + 5
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
     if alive():
         if process is globals().get('app'):
             print('Isolated editor group still active. Forced cleanup required.', flush=True)

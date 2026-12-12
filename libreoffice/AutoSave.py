@@ -295,7 +295,7 @@ class Manager(unohelper.Base, XCallback, XDocumentEventListener):
     def timer(self):
         while self.running:
             time.sleep(0.25)
-            if not self.queued and (any(s.enabled for s in self.states) or self.local_saves.pending()):
+            if not self.queued and (any(s.enabled for s in self.states) or self.local_saves.has_runnable_work()):
                 self.queued = True
                 try:
                     self.callback.addCallback(self, None)

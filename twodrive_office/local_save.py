@@ -134,6 +134,14 @@ class LocalRevision:
                 if force:
                     raise
 
+    def retire(self, *, require_recovery):
+        """Hand a closed document to the queue without doing any mount I/O."""
+        with self.lock:
+            self.closed = True
+            self.recovered = require_recovery
+            self.due_at = float("inf") if require_recovery else self.clock()
+            self.auto_publish = True
+
     def release(self):
         with self.lock:
             self.closed = True
@@ -195,7 +203,7 @@ class LocalSaveQueue:
                 # An editor may already have loaded the old mount contents.
                 # Do not publish a crash-recovered revision behind that model.
                 # Recovery is permitted only after all editors have exited.
-                record.closed, record.recovered, record.due_at = True, True, float("inf")
+                record.retire(require_recovery=True)
                 self.records.append(record)
             except (KeyError, TypeError, ValueError, OSError, SaveError):
                 if record:
@@ -223,6 +231,19 @@ class LocalSaveQueue:
                 pass  # Durable revision remains queued, including after restart.
         self._release_if_done(record)
 
+    def try_retire(self, record, *, require_recovery):
+        # An in-flight write owns the record. Leave that session for a later
+        # prune rather than waiting for the mount on the new opener's thread.
+        with self.lock:
+            if not record.lock.acquire(blocking=False):
+                return False
+            try:
+                record.retire(require_recovery=require_recovery)
+                self._release_if_done(record)
+                return True
+            finally:
+                record.lock.release()
+
     def _release_if_done(self, record):
         # Close and the periodic worker may both observe the last publication.
         with self.lock:
@@ -238,6 +259,13 @@ class LocalSaveQueue:
         for record in records:
             record.publish()
             self._release_if_done(record)
+
+    def has_runnable_work(self):
+        """Timer hint only. publish() checks eligibility again under the record lock."""
+        with self.lock:
+            now = self.clock()
+            return any(record.blob and record.auto_publish
+                       and now >= max(record.due_at, record.retry_at) for record in self.records)
 
     def pending(self):
         with self.lock:
