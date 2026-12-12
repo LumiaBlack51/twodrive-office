@@ -221,15 +221,23 @@ class LocalSaveQueue:
                 record.publish(force=True)
             except (SaveError, OSError):
                 pass  # Durable revision remains queued, including after restart.
-        self.tick()
+        self._release_if_done(record)
+
+    def _release_if_done(self, record):
+        # Close and the periodic worker may both observe the last publication.
+        with self.lock:
+            if record.closed and not record.blob and record in self.records:
+                record.release()
+                self.records.remove(record)
 
     def tick(self):
+        # Each revision serializes its own I/O. Do not block unrelated opens
+        # or closes on the queue lock while the mount is slow.
         with self.lock:
-            for record in list(self.records):
-                record.publish()
-                if record.closed and not record.blob:
-                    record.release()
-                    self.records.remove(record)
+            records = list(self.records)
+        for record in records:
+            record.publish()
+            self._release_if_done(record)
 
     def pending(self):
         with self.lock:

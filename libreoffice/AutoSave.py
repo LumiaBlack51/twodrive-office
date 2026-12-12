@@ -34,6 +34,10 @@ def prop(name, value):
     return result
 
 
+def closed_original():
+    raise SaveError("原位保存会话已结束，请在退出编辑器后恢复本地版本")
+
+
 class AbortInteraction(unohelper.Base, XInteractionHandler):
     def handle(self, request):
         # Never display password, overwrite, format or network dialogs on a timer.
@@ -64,7 +68,7 @@ class DocumentState(unohelper.Base, XModifyListener):
 
     def disposing(self, event):
         if self.local:
-            self.manager.local_saves.close(self.local)
+            self.close_local(self.local)
         self.closed = True
         self.enabled = False
         self.manager.states = [state for state in self.manager.states if state is not self]
@@ -113,10 +117,19 @@ class DocumentState(unohelper.Base, XModifyListener):
             if os.environ.get("TWODRIVE_OFFICE_DEBUG") == "1":
                 print("TwoDrive auto-enable failed:", repr(exc), flush=True)
 
+    def close_local(self, record):
+        self.manager.local_saves.close(record)
+        with record.lock:
+            if record.plan.in_place and record.blob:
+                # The native writer can no longer save this model. Keep its lock
+                # and revision for recovery. A missing writer would allow replace.
+                record.auto_publish = False
+                record.writer = closed_original
+
     def disable(self):
         record = self.local
         try:
-            self.manager.local_saves.close(record)
+            self.close_local(record)
         finally:
             # Even if reopening fails, never use a record whose lock was released.
             self.local = self.content_digest = None
@@ -177,18 +190,22 @@ class DocumentState(unohelper.Base, XModifyListener):
         # Keep LibreOffice's native medium/file identity current. Replacing its
         # file behind its back would make the next Ctrl+S ask about an external
         # modification. This callback is invoked only on the UNO UI thread.
-        if (record is not self.local or record.plan != self.plan or self.closed or not self.enabled
-                or self.document.isModified()):
-            raise SaveError("新修改仍待本地保存；已有本地版本继续保留")
-        self.checked_source()
-        self.saving = True
+        was_saving = self.saving
         try:
+            # Even read-only UNO calls can fail as the model is being disposed.
+            if (record is not self.local or record.plan != self.plan or self.closed or not self.enabled
+                    or self.document.isModified()):
+                raise SaveError("新修改仍待本地保存；已有本地版本继续保留")
+            self.checked_source()
+            self.saving = True
             self.document.storeSelf((prop("InteractionHandler", AbortInteraction()),))
             return fingerprint(self.plan.target)
+        except SaveError:
+            raise
         except Exception as exc:
             raise SaveError("提交 TwoDrive 失败；本地版本继续保留") from exc
         finally:
-            self.saving = False
+            self.saving = was_saving
 
     def save(self):
         if not self.enabled or self.closed or self.saving:
@@ -385,9 +402,7 @@ class AutoSave(unohelper.Base, XJob, XJobExecutor, XDispatchProvider, XDispatch,
 
     def queryDispatch(self, url, target, flags):
         if url.Protocol == PROTOCOL:
-            instance = manager(self.context)
-            if self not in instance.dispatchers:
-                instance.dispatchers.append(self)
+            manager(self.context)
             return self
         return None
 
@@ -434,13 +449,21 @@ class AutoSave(unohelper.Base, XJob, XJobExecutor, XDispatchProvider, XDispatch,
         instance.refresh()
 
     def addStatusListener(self, listener, url):
+        if not self.listeners:
+            manager(self.context).dispatchers.append(self)
         self.listeners.append((listener, url))
         self.update_status()
 
     def removeStatusListener(self, listener, url):
+        if not self.listeners:
+            return
         self.listeners = [(l, u) for l, u in self.listeners if l != listener or u.Complete != url.Complete]
+        if not self.listeners:
+            manager(self.context).dispatchers.remove(self)
 
     def update_status(self):
+        if not self.listeners:
+            return
         try:
             state = manager(self.context).current(self.frame)
         except Exception:
@@ -455,7 +478,7 @@ class AutoSave(unohelper.Base, XJob, XJobExecutor, XDispatchProvider, XDispatch,
             try:
                 listener.statusChanged(event)
             except Exception:
-                self.listeners.remove((listener, url))
+                self.removeStatusListener(listener, url)
 
     def getImplementationName(self):
         return IMPLEMENTATION

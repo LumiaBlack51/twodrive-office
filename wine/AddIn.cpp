@@ -63,7 +63,7 @@ struct Http {
   std::string request(const wchar_t *verb, const std::string &path,
                       const std::string &body = {},
                       const std::string &headers = {}, HANDLE upload = INVALID_HANDLE_VALUE) {
-    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.3",
+    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.4",
                                  WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr,
                                  0));
     WinHttpSetTimeouts(session.h, 2000, 2000, 5000, 5000);
@@ -796,7 +796,7 @@ public:
         if (result) {
           result->vt = VT_BSTR;
           result->bstrVal =
-              SysAllocString(wide(id == 16 ? "0.3.3" : activeStatus()).c_str());
+              SysAllocString(wide(id == 16 ? "0.3.4" : activeStatus()).c_str());
         }
         return S_OK;
       }

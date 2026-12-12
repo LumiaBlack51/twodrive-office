@@ -17,7 +17,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .policy import Settings, SaveError, SavePlan, atomic_write, check_source, fingerprint, normalized, plan_save, prepare_target
-from .lifecycle import Activity
+from .lifecycle import Activity, BridgePublisher
 from .local_save import LocalSaveQueue
 
 MAX_CONTENT = 128 * 1024 * 1024
@@ -142,8 +142,8 @@ class Bridge:
                          data.get("copy_directory"))
         if plan.in_place and data.get("confirm_source") is not True:
             raise SaveError("请确认选择的原文件就是当前打开的文档")
+        self.prune()
         with self.lock:
-            self.prune()
             if any(s.plan.target == plan.target for s in self.sessions.values()):
                 raise SaveError("另一文档会话正在保存此目标")
             if len(self.sessions) >= 100:
@@ -160,9 +160,12 @@ class Bridge:
 
     def prune(self):
         now = time.monotonic()
-        for key, session in list(self.sessions.items()):
-            if now - session.touched > 3600 and not session.lock.locked():
-                self.close(key)
+        with self.lock:
+            expired = [key for key, session in self.sessions.items()
+                       if now - session.touched > 3600 and not session.lock.locked()]
+            retired = [self.sessions.pop(key) for key in expired]
+        for session in retired:
+            self._close_session(session)
 
     def save(self, key: str, content: bytes, revision: int | None = None, *, snapshot_digest: str | None = None, defer=False):
         with self.lock:
@@ -250,25 +253,28 @@ class Bridge:
 
     def close(self, key):
         with self.lock:
-            session = self.sessions.get(key)
-            if session:
-                with session.lock:
-                    if session.native_publish and session.local.blob:
-                        # Native Save failed/Office disappeared. Preserve the
-                        # revision until no editor can hold an older model.
-                        session.local.closed = session.local.recovered = True
-                        session.local.due_at = float("inf")
-                        session.local.auto_publish = True
-                    else:
-                        self.local_saves.close(session.local)
-                    self.sessions.pop(key, None)
-                    return self.saved_result(session)
-        return {"status": "disabled"}
+            session = self.sessions.pop(key, None)
+        return self._close_session(session) if session else {"status": "disabled"}
+
+    def _close_session(self, session):
+        # The queue still owns the destination until the last write finishes.
+        # Waiting here must not lock the session registry for other documents.
+        with session.lock:
+            if session.native_publish and session.local.blob:
+                # Native Save failed/Office disappeared. Preserve the
+                # revision until no editor can hold an older model.
+                session.local.closed = session.local.recovered = True
+                session.local.due_at = float("inf")
+                session.local.auto_publish = True
+            else:
+                self.local_saves.close(session.local)
+            return self.saved_result(session)
 
 
 class BridgeServer(ThreadingHTTPServer):
     def __init__(self, *args, listener=None, **kwargs):
         self.activity = Activity()
+        self.publisher = None
         super().__init__(*args, bind_and_activate=listener is None, **kwargs)
         if listener is not None:
             self.socket.close()
@@ -297,7 +303,17 @@ class BridgeServer(ThreadingHTTPServer):
             self.activity.end()
 
     def service_actions(self):
-        self.bridge.local_saves.tick()
+        # serve_forever() calls this hook. The on-demand loop owns its own worker.
+        if self.publisher is None:
+            self.publisher = BridgePublisher(self.bridge.local_saves)
+        self.publisher.schedule()
+
+    def server_close(self):
+        try:
+            if self.publisher is not None:
+                self.publisher.close()
+        finally:
+            super().server_close()
 
 
 def make_server(bridge: Bridge, port: int | None = None, *, listener=None):

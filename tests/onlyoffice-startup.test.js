@@ -53,7 +53,7 @@ async function startup({source = "/mount/deck.pptx", inPlace = true, failure = n
     });
     plugin.init();
     await new Promise(setImmediate);
-    return {controls, calls, events, timers, engine, editor};
+    return {controls, calls, events, timers, engine, editor, parent: window.parent};
 }
 
 const staged = {status: "saved_local", target: "/mount/deck.pptx", cloud_status: "pending_interval"};
@@ -199,6 +199,38 @@ test("canonical bridge classification rejects automatic copy sessions and closes
     assert.equal(state.controls.get("enabled").checked, false);
     assert.deepEqual(state.calls.at(-1), {path: "/sessions/session-id", method: "DELETE"});
     assert.equal(state.calls.some(call => call.path.endsWith("/snapshot")), false);
+});
+
+test("idle copy polls rescan both UTF-16 alignments and send fresh revisions even for media-only edits", async () => {
+    const source = "/outside/deck.pptx", root = "file:///tmp/recover/deck";
+    const writes = [];
+    const state = await startup({source, inPlace: false, onSave: (_, body) => {
+        writes.push(JSON.parse(new TextDecoder().decode(body)));
+        return staged;
+    }});
+    const model = Buffer.alloc(256, 13);
+    model.write(" img1.png ", 16, "utf16le");
+    model.write(" photo.bmp ", 129, "utf16le");
+    const binary = "PPTY;v1;256;" + model.toString("base64");
+    state.editor.binary = binary;
+    const media = {"img1.png": "AQ==", "photo.bmp": "Ag=="};
+    state.parent.AscCommon.registry = {urls: {}, root};
+    state.parent.AscDesktopEditor.GetImageBase64 = url => media[url.replace(root + "/media/", "")];
+    let now = 0;
+    state.engine.now = () => now;
+    const enabled = state.controls.get("enabled");
+    enabled.checked = true;
+    enabled.dispatchEvent(new Event("change"));
+    await new Promise(setImmediate);
+    for (let revision = 1; revision <= 3; ++revision) {
+        if (revision === 3) media["photo.bmp"] = "Aw==";
+        now = (revision - 1) * 9000;
+        if (revision > 1) await state.timers[1]();
+        now += 1000;
+        await state.timers[0]();
+        assert.deepEqual(writes[revision - 1], {binary, media, source_path: source, revision});
+    }
+    assert.equal(writes.length, 3);
 });
 
 test("untitled documents and rejected mounts never start automatic writes", async () => {

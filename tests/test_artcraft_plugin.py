@@ -380,6 +380,43 @@ class PluginTests(unittest.TestCase):
             other.enable(self.info(), "wordcraft", str(self.settings.copy_directory), 5)
         self.assertEqual(other.pending()[0]["label"], "修订写入中断")
 
+    def test_pause_and_close_flush_early_then_respect_publication_backoff(self):
+        for action in ("pause", "close"):
+            for interval in (1, 180):
+                with self.subTest(action=action, interval=interval):
+                    self.now = 0
+                    self.enable(interval=interval, directory=str(self.mount / f"{action}-{interval}"))
+                    self.runtime.tick()
+                    state = self.state()
+                    if action == "pause":
+                        self.command("pause")
+                    else:
+                        self.runtime.handle("events/documentClosed", self.info())
+                    attempts = []
+
+                    def fail(*args):
+                        attempts.append(self.now)
+                        raise OSError("disk full")
+
+                    with patch("twodrive_office.local_save.atomic_write", side_effect=fail):
+                        for self.now in range(1, 32):
+                            self.runtime.tick()
+                    self.assertIn("disk full", state.error)
+                    self.assertEqual(state.record.blob.read_bytes(), self.source.read_bytes())
+                    self.assertTrue(state.manifest.exists())
+                    self.assertTrue(state.record.manifest.exists())
+                    self.assertIn(state, self.runtime.manager().retired)
+                    self.assertEqual(attempts, [1, 3, 7, 15, 31])
+                    self.now = 62
+                    self.runtime.tick()
+                    self.assertFalse(state.plan.target.exists())
+                    self.now = 63
+                    self.runtime.tick()
+                    self.assertEqual(state.plan.target.read_bytes(), self.source.read_bytes())
+                    self.assertFalse(state.manifest.exists())
+                    self.assertFalse(state.record.manifest.exists())
+                    self.assertNotIn(state, self.runtime.manager().retired)
+
     def test_pause_and_close_keep_failed_final_capture_across_multiple_ticks(self):
         for action in ("pause", "close"):
             with self.subTest(action=action):
