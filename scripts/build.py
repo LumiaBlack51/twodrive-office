@@ -54,7 +54,7 @@ def build():
         with zipfile.ZipFile(wine, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(dll, "wine/TwoDrive.Wine.dll")
             archive.write(ROOT / "README.wine.md", "README.md")
-            for name in ("LICENSE", "docs/wine.md", "docs/verification.md", "docs/releases/v0.3.2.md", "scripts/install_wine.py", "scripts/bridge_install.py"):
+            for name in ("LICENSE", "docs/wine.md", "docs/verification.md", f"docs/releases/v{__version__}.md", "scripts/install_wine.py", "scripts/bridge_install.py"):
                 archive.write(ROOT / name, name)
             for path in sorted((ROOT / "twodrive_office").glob("*.py")):
                 archive.write(path, str(path.relative_to(ROOT)))

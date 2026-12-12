@@ -6,7 +6,7 @@
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 <p align="center">
   <a href="#安装"><strong>开始使用</strong></a> ·
-  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.2">下载 Linux 预览版</a> ·
+  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.3">下载 Linux 预览版</a> ·
   <a href="docs/usage.md">使用与恢复</a> ·
   <a href="docs/verification.md">验证记录</a>
 </p>
@@ -27,7 +27,7 @@
 
 Linux 需要 **Python 3.10+**、对应编辑器，以及已登录并挂载的 TwoDrive。默认挂载目录是 `~/TwoDrive/OneDrive`。还没有挂载时，先完成 [TwoDrive 安装与登录](https://github.com/LumiaBlack51/twodrive/blob/main/doc/getting-started.zh-CN.md)。
 
-**LibreOffice 或 ONLYOFFICE**　在源码目录配置挂载，然后只运行对应编辑器的安装命令。安装脚本会构建插件，下次启动编辑器时生效。需要安装脚本时，可以下载并解压 [v0.3.2 源码 ZIP](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.2.zip)。
+**LibreOffice 或 ONLYOFFICE**　在源码目录配置挂载，然后只运行对应编辑器的安装命令。安装脚本会构建插件，下次启动编辑器时生效。需要安装脚本时，可以下载并解压 [v0.3.3 源码 ZIP](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.3.zip)。
 
 ```bash
 python3 -m twodrive_office.cli configure
@@ -39,7 +39,7 @@ python3 scripts/install.py --libreoffice
 python3 scripts/install.py --onlyoffice --bridge
 ```
 
-**Wine / Soda**　下载并解压 `twodrive-autosave-0.3.2-wine-x64.zip`，正常退出目标 bottle，然后在解压目录按指南安装加载项和桥接服务。v0.3.2 发布页同时提供 `.oxt`、`.plugin` 和 `SHA256SUMS`。手动安装 ONLYOFFICE 通用包仍需配置桥接服务。[下载与校验文件](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.2) · [Wine 安装步骤](docs/wine.md#installation)
+**Wine / Soda**　下载并解压 `twodrive-autosave-0.3.3-wine-x64.zip`，正常退出目标 bottle，然后在解压目录按指南安装加载项和桥接服务。v0.3.3 发布页同时提供 `.oxt`、`.plugin` 和 `SHA256SUMS`。手动安装 ONLYOFFICE 通用包仍需配置桥接服务。[下载与校验文件](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.3) · [Wine 安装步骤](docs/wine.md#installation)
 
 ## 使用
 

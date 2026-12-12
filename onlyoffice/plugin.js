@@ -262,14 +262,17 @@
         $("bridge-url").value = bridge.url;
         $("bridge-token").value = bridge.token;
         $("enabled").addEventListener("change", () => { autoAttempted = true; toggle(); });
-        $("save-now").addEventListener("click", async () => {
-            engine.changed();
-            await engine.tick(true);
-            if (session && engine.dueAt === null) {
-                try { await jsonPost("/sessions/" + session.session_id + "/flush", {}); report("已提交 TwoDrive，等待云端同步"); }
-                catch (error) { report("本地版本已保留；提交 TwoDrive 失败：" + error.message); }
-            }
-        });
+        $("save-now").addEventListener("click", () => engine.saveNow(async () => {
+            const current = session;
+            if (sourcePath(window.parent.AscDesktopEditor) !== current.source_path)
+                throw new Error("文档已另存为新文件，请重新开启自动保存");
+            const result = await jsonPost("/sessions/" + current.session_id + "/flush", {});
+            if (disposed || session !== current) return;
+            if (result.sync_error || result.status !== "saved_local" || result.target !== current.target || result.cloud_status !== "managed_by_twodrive")
+                throw new Error(result.sync_error || "未收到当前文档的提交确认");
+            $("target").textContent = "TwoDrive 目标：" + current.target;
+            return "已提交 TwoDrive，等待云端同步" + (current.in_place ? "" : "；原文档的保存状态未改变");
+        }));
         $("connect").addEventListener("click", () => connect());
         $("choose-directory").addEventListener("click", async () => {
             try { const result = await jsonPost("/pick-directory", {}); if (result.path) $("copy-directory").value = result.path; publish(); }

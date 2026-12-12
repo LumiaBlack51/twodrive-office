@@ -161,7 +161,7 @@ def prepare_native(bridge, key, *, explicit=False):
     session = bridge.sessions.get(key)
     if session is None or not session.native_publish:
         raise SaveError('不是 Office 原位保存会话')
-    with session.lock:
+    with session.active():
         check_office_source(session.source)
         if explicit:
             # Only the COM client's observed user Save event uses this path.
@@ -184,7 +184,7 @@ def complete_native_digest(bridge, key, digest, token, *, replay=True):
     session = bridge.sessions.get(key)
     if session is None or not session.native_publish:
         raise SaveError('不是 Office 原位保存会话')
-    with session.lock:
+    with session.active():
         if replay and session.native_receipt and not session.native_token:
             accepted_token, accepted_digest, revision, saved = session.native_receipt
             if (secrets.compare_digest(token or '', accepted_token) and digest == accepted_digest

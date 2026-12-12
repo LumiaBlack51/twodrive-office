@@ -38,12 +38,16 @@ def main():
             queue = LocalSaveQueue(settings)
             try:
                 queue.allow_recovery()
+                revisions = list(queue.records)
                 queue.tick()
-                if queue.pending():
-                    raise SaveError("仍有未提交版本；请用 pending 查看，检查挂载或目标冲突")
+                committed = sum(record.blob is None for record in revisions)
+                skipped, other = queue.recovery_counts()
+                print(f"挂载目录恢复结果：已提交 {committed}，异根跳过 {skipped}，其他未完成 {other}。"
+                      "云端完成状态由 TwoDrive 管理", flush=True)
+                if skipped or other:
+                    raise SaveError("仍有未提交版本；请用 pending 查看，检查原挂载目录或目标冲突")
             finally:
                 queue.shutdown()
-            print("本地待同步版本已提交 TwoDrive；云端完成状态由 TwoDrive 管理")
             return
         if args.command == "configure":
             if args.mount_root:

@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -115,6 +116,15 @@ class Session:
     native_revision: int = 0
     native_receipt: tuple | None = None
 
+    @contextmanager
+    def active(self):
+        # Lookup and lock acquisition are separate. Close may already have
+        # handed the target and its recovery directory to another session.
+        with self.lock:
+            if self.local.closed:
+                raise SaveError("自动保存会话已结束，请重新开启")
+            yield
+
 
 class Bridge:
     def __init__(self, settings: Settings, *, state_root=None, clock=time.monotonic):
@@ -160,7 +170,7 @@ class Bridge:
             if not session:
                 raise SaveError("自动保存会话已结束，请重新开启")
             session.touched = time.monotonic()
-        with session.lock:
+        with session.active():
             if revision is not None and revision <= session.last_revision:
                 return {"status": "already_saved_newer", "target": str(session.plan.target)}
             check_source(session.source)
@@ -178,7 +188,7 @@ class Bridge:
             session.content_digest = content_digest
             if revision is not None:
                 session.last_revision = revision
-        return dict(self.saved_result(session), unchanged=unchanged)
+            return dict(self.saved_result(session), unchanged=unchanged)
 
     def saved_result(self, session):
         with session.local.lock:
@@ -190,8 +200,11 @@ class Bridge:
     def validate_unchanged_target(self, session: Session):
         # A no-op still has to detect disconnected mounts, symlink changes,
         # deleted originals and external edits before acknowledging the save.
-        session.local.settings = self.settings
-        session.local.validate()
+        with session.local.lock:
+            session.local.settings = self.settings
+            session.local.validate()
+            if session.local.blob:
+                session.local.verify_blob()
         check_source(session.source)
 
     def save_snapshot(self, key: str, payload: bytes):
@@ -215,7 +228,7 @@ class Bridge:
         # can emit different ZIP timestamps for the very same model.
         model = {name: value for name, value in snapshot.items() if name != "revision"}
         checksum = hashlib.sha256(json.dumps(model, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        with session.lock:
+        with session.active():
             if revision <= session.last_revision:
                 return {"status": "already_saved_newer", "target": str(session.plan.target)}
             if checksum == session.snapshot_digest:
@@ -231,7 +244,7 @@ class Bridge:
             raise SaveError("自动保存会话已结束")
         if session.native_publish:
             raise SaveError("请在 Office 中使用立即保存，以保留原生文档状态")
-        with session.lock:
+        with session.active():
             session.local.publish(force=True)
             return self.saved_result(session)
 

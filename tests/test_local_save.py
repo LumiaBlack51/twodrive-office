@@ -125,6 +125,29 @@ class LocalSaveTests(unittest.TestCase):
         queue.tick()
         self.assertEqual(self.target.read_bytes(), b"previous")
 
+    def test_closed_record_cannot_stage_or_acknowledge_a_new_sessions_data(self):
+        self.queue.close(self.record)
+        current = self.queue.open(self.plan, fingerprint(self.target))
+        current.stage(b"current")
+        manifest = current.manifest.read_bytes()
+        with self.assertRaises(SaveError):
+            self.record.stage(b"stale")
+        with self.assertRaises(SaveError):
+            self.record.native_saved()
+        self.assertEqual(current.manifest.read_bytes(), manifest)
+        self.assertEqual(current.blob.read_bytes(), b"current")
+
+    def test_damaged_revision_cannot_invoke_custom_writer_or_discard_manifest(self):
+        self.record.stage(b"valid")
+        self.record.blob.write_bytes(b"wrong")
+        self.record.writer = lambda: self.fail("writer invoked with corrupt recovery data")
+        self.now = 180
+        self.queue.tick()
+        self.assertIn("校验失败", self.record.error)
+        self.assertTrue(self.record.manifest.exists())
+        self.assertTrue(self.queue.pending())
+        self.assertEqual(self.target.read_bytes(), b"original")
+
     def test_new_edits_revalidate_replaced_directory(self):
         self.record.stage(b"retained")
         original = self.mount / "old.docx"

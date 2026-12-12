@@ -31,6 +31,37 @@ class ControllerTests
         }
     }
     static void Check(bool value, string name) { if (!value) throw new Exception(name); }
+    static void CheckIdleConflict(string root, DateTime now, bool force)
+    {
+        string path = Path.Combine(root, "idle.xlsx");
+        File.WriteAllText(path, "original");
+        var controller = new SaveController(new Guard(), 30);
+        var document = new Document { Key="idle", FullName=path, Saved=true, Eligible=true };
+        controller.Tick(document, now, false);
+        File.WriteAllText(path, "external version");
+        controller.Tick(document, now.AddSeconds(1), false);
+        controller.Tick(document, now.AddSeconds(2), false);
+        bool pausedOnIdle = controller.IsPaused(document) && controller.StatusFor(document).Contains("磁盘");
+        document.Saved = false;
+        controller.Tick(document, now.AddSeconds(40), force);
+        Check(document.Saves == 0 && !document.Saved && File.ReadAllText(path) == "external version",
+              "idle polls must not authorize overwriting external changes, force=" + force);
+        Check(pausedOnIdle && controller.IsPaused(document) && controller.StatusFor(document).Contains("磁盘"),
+              "external changes pause this session and warn the user");
+        controller.Pause(document, false);
+        controller.Tick(document, now.AddSeconds(41), true);
+        Check(controller.IsPaused(document) && document.Saves == 0, "resuming must not accept an unknown version");
+        controller.ForgetExcept(new HashSet<string>());
+        document.Saved = true;
+        controller.Tick(document, now.AddSeconds(42), false);
+        document.Saved = false;
+        controller.Tick(document, now.AddSeconds(75), force);
+        controller.Tick(document, now.AddSeconds(76), false);
+        document.Saved = false;
+        controller.Tick(document, now.AddSeconds(110), force);
+        Check(document.Saves == 2 && document.Saved && !controller.IsPaused(document),
+              "reopening and confirmed native saves establish a usable baseline");
+    }
     static int Main()
     {
         string root = Path.Combine(Path.GetTempPath(), "twodrive-office-test-" + Guid.NewGuid().ToString("N"));
@@ -43,6 +74,8 @@ class ControllerTests
             var document = new Document { Key="one", FullName=path, Saved=true, Eligible=true };
             var scheduler = new SaveController(guard, 30);
             var now = new DateTime(2026,11,7,0,0,0,DateTimeKind.Utc);
+            CheckIdleConflict(root, now, false);
+            CheckIdleConflict(root, now, true);
             scheduler.Tick(document, now, false);
             Check(document.Saves == 0, "opening clean documents must not save");
             document.Saved = false;
@@ -86,6 +119,7 @@ class ControllerTests
             File.WriteAllText(path, "external writer changed the document");
             scheduler.Tick(document, now.AddSeconds(240), true);
             Check(document.Saves == 4 && !document.Saved, "external modifications block overwrite");
+            scheduler.Pause(document, false);
             document.FullName = Path.Combine(root, "elsewhere.docx");
             File.WriteAllText(document.FullName, "other");
             scheduler.Tick(document, now.AddSeconds(270), true);

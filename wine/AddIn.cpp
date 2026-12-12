@@ -63,7 +63,7 @@ struct Http {
   std::string request(const wchar_t *verb, const std::string &path,
                       const std::string &body = {},
                       const std::string &headers = {}, HANDLE upload = INVALID_HANDLE_VALUE) {
-    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.2",
+    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.3",
                                  WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr,
                                  0));
     WinHttpSetTimeouts(session.h, 2000, 2000, 5000, 5000);
@@ -186,10 +186,13 @@ struct SnapshotTransfer {
   }
 };
 
+constexpr char waitingStatus[] = "等待打开 TwoDrive 文档";
+
 struct Record {
   D identity;
   std::wstring autoName, sessionName;
   std::string session, source;
+  std::string status = waitingStatus;
   bool paused = false, inPlace = false, nativeObserved = false;
   unsigned long long revision = 0;
   ULONGLONG due = 0, lastStage = 0, lastCaptureAttempt = 0,
@@ -273,7 +276,7 @@ class AddIn : public Ext, public Ribbon {
   bool busy = false, settingsReady = false;
   ULONGLONG nextConnect = 0;
   std::wstring host;
-  std::string root, prefix, status = "等待打开 TwoDrive 文档";
+  std::string root, prefix, setupStatus = waitingStatus;
   Http http;
   std::map<std::string, Record> records;
   std::map<std::string, D> closing;
@@ -342,6 +345,7 @@ class AddIn : public Ext, public Ribbon {
     return host == L"Word" ? "docx" : host == L"Excel" ? "xlsx" : "pptx";
   }
   std::string documentKey(const D &doc) {
+    if (!doc.p) throw std::runtime_error("No active document");
     auto identity = doc.key();
     if (records.count(identity))
       return identity;
@@ -383,7 +387,7 @@ class AddIn : public Ext, public Ribbon {
     }
     root = mount;
     settingsReady = true;
-    status = "等待打开 TwoDrive 文档";
+    setupStatus = waitingStatus;
   }
   bool eligible(const D &doc) {
     if (doc.num(L"ReadOnly") || doc.num(L"HasVBProject"))
@@ -483,7 +487,7 @@ class AddIn : public Ext, public Ribbon {
       record.quietSnapshot = false;
       record.lastStage = 0;
       record.due = GetTickCount64() + interval;
-      status = "Office 已保存至 TwoDrive，上传由 TwoDrive 管理";
+      record.status = "Office 已保存至 TwoDrive，上传由 TwoDrive 管理";
       return true;
     }
     record.quietSnapshot = host == L"PowerPoint" && job->unchanged;
@@ -491,12 +495,12 @@ class AddIn : public Ext, public Ribbon {
       record.lastSnapshot = std::move(job->checksum);
       record.lastStage = GetTickCount64();
     }
-    status = "已本地保存，待提交 TwoDrive";
+    record.status = "已本地保存，待提交 TwoDrive";
     return true;
   }
   void close(Record &record) {
     try { finishTransfer(record, true); }
-    catch (const std::exception &e) { status = e.what(); }
+    catch (const std::exception &e) { record.status = e.what(); }
     if (record.session.empty())
       return;
     try {
@@ -539,7 +543,7 @@ class AddIn : public Ext, public Ribbon {
     job->start();
     record.transfer = std::move(job);
     record.dirtySince = 0;
-    status = "正在写入本地恢复版本";
+    record.status = "正在写入本地恢复版本";
   }
   std::unique_ptr<SnapshotTransfer> savedFile(const D &doc, const Record &record,
                                                std::string approval = {}) {
@@ -563,7 +567,7 @@ class AddIn : public Ext, public Ribbon {
   void confirm(Record &record) {
     record.savedFile->start();
     record.transfer = std::move(record.savedFile);
-    status = "Office 已写入文件，正在确认";
+    record.status = "Office 已写入文件，正在确认";
   }
   void publish(const D &doc, Record &record) {
     if (source(doc) != record.source)
@@ -587,7 +591,7 @@ class AddIn : public Ext, public Ribbon {
       http.request(L"POST", "/sessions/" + record.session + "/flush");
     record.lastSnapshot.clear();
     record.due = GetTickCount64() + interval;
-    status = "已保存至 TwoDrive，上传由 TwoDrive 管理";
+    record.status = "已保存至 TwoDrive，上传由 TwoDrive 管理";
   }
   D active() {
     try {
@@ -604,6 +608,16 @@ class AddIn : public Ext, public Ribbon {
       return D(
           docs.call(L"Item", DISPATCH_METHOD | DISPATCH_PROPERTYGET, {V(1L)}));
     }
+  }
+  std::string activeStatus() {
+    if (!settingsReady) return setupStatus;
+    try {
+      auto it = records.find(documentKey(active()));
+      if (it != records.end()) return it->second.status;
+    } catch (const std::exception &) {
+      // There may be no document while Office switches windows.
+    }
+    return waitingStatus;
   }
   void process(const D &doc, bool force = false, bool manual = false) {
     if (!settingsReady)
@@ -643,7 +657,7 @@ class AddIn : public Ext, public Ribbon {
       rec.dirtySince = 0;
       rec.captureGap = 5000;
       rec.inPlace = bool_field(result, "in_place");
-      status = "自动保存已开启，等待修改";
+      rec.status = "自动保存已开启，等待修改";
       rec.due = GetTickCount64() + interval;
       rec.paused = false;
     }
@@ -654,7 +668,7 @@ class AddIn : public Ext, public Ribbon {
       rec.lastHeartbeat = GetTickCount64();
       auto error = field(response, "sync_error");
       if (!error.empty())
-        status = error;
+        rec.status = error;
     }
     // After-save events can arrive between polls. A pinned file can be
     // acknowledged even after the user starts the next edit. A before-save
@@ -782,7 +796,7 @@ public:
         if (result) {
           result->vt = VT_BSTR;
           result->bstrVal =
-              SysAllocString(wide(id == 16 ? "0.3.2" : status).c_str());
+              SysAllocString(wide(id == 16 ? "0.3.3" : activeStatus()).c_str());
         }
         return S_OK;
       }
@@ -812,9 +826,11 @@ public:
       if (busy)
         return S_OK;
       busy = true;
+      std::string key;
       try {
         auto doc = active();
-        auto &rec = records[documentKey(doc)];
+        key = documentKey(doc);
+        auto &rec = records[key];
         if (id == 10) {
           bool pressed = args->cArgs && args->rgvarg[0].vt == VT_BOOL &&
                          args->rgvarg[0].boolVal;
@@ -825,8 +841,9 @@ public:
             try {
               if (!rec.session.empty())
                 process(doc, true);
+              rec.status = "此文档自动保存已暂停";
             } catch (const std::exception &e) {
-              status = e.what();
+              rec.status = std::string("此文档自动保存已暂停，") + e.what();
             }
             close(rec);
             rec.paused = true;
@@ -834,7 +851,8 @@ public:
         } else if (id == 12)
           process(doc, true, true);
       } catch (const std::exception &e) {
-        status = e.what();
+        if (!settingsReady) setupStatus = e.what();
+        else if (auto it = records.find(key); it != records.end()) it->second.status = e.what();
       }
       busy = false;
       if (ribbon.p)
@@ -843,7 +861,7 @@ public:
         } catch (...) {
         }
     } catch (const std::exception &e) {
-      status = e.what();
+      if (!settingsReady) setupStatus = e.what();
       busy = false;
     }
     return S_OK;
@@ -910,7 +928,7 @@ public:
       if (instance)
         D(instance).put(L"Object", V((IDispatch *)(Ext *)this));
     } catch (const std::exception &e) {
-      status = e.what();
+      setupStatus = e.what();
     }
     return S_OK;
   }
@@ -928,7 +946,7 @@ public:
           record.savedFile = savedFile(record.identity, record);
           record.nativeObserved = false;
         }
-      } catch (const std::exception &e) { status = e.what(); }
+      } catch (const std::exception &e) { record.status = e.what(); }
     }
     busy = false;
   }
@@ -956,22 +974,23 @@ public:
         try {
           D doc(docs.call(L"Item", DISPATCH_PROPERTYGET | DISPATCH_METHOD,
                           {V(i)}));
-          open.insert(documentKey(doc));
+          auto key = documentKey(doc);
+          open.insert(key);
           try {
             process(doc);
           } catch (const SessionClosed &) {
             // Idle shutdown is independent of stale Office processes. Reopen
             // through bridge validation; retained revisions block unsafe reuse.
-            auto &record = records[documentKey(doc)];
+            auto &record = records[key];
             record.session.clear();
             record.lastAutoCheck = 0;
-            status = "保存会话已空闲退出，正在重新连接";
+            record.status = "保存会话已空闲退出，正在重新连接";
           } catch (const std::exception &e) {
-            records[documentKey(doc)].deferRetry(GetTickCount64());
-            status = e.what();
+            auto &record = records[key];
+            record.deferRetry(GetTickCount64());
+            record.status = e.what();
           }
-        } catch (const std::exception &e) {
-          status = e.what();
+        } catch (const std::exception &) {
           complete = false;
         }
       }
@@ -986,7 +1005,7 @@ public:
       if (ribbon.p)
         ribbon.method(L"Invalidate");
     } catch (const std::exception &e) {
-      status = e.what();
+      if (!settingsReady) setupStatus = e.what();
     }
     busy = false;
   }
@@ -1007,13 +1026,15 @@ public:
     if (!beforeClose && !userSave)
       return;
     busy = true;
+    std::string key;
     try {
       for (UINT i = 0; i < args->cArgs; i++)
         if (args->rgvarg[i].vt == VT_DISPATCH) {
           D doc(args->rgvarg[i].pdispVal);
+          key = documentKey(doc);
+          auto it = records.find(key);
           if (beforeClose) {
-            if (savedCloseRequests.erase(documentKey(doc))) break;
-            auto it = records.find(documentKey(doc));
+            if (savedCloseRequests.erase(key)) break;
             if (it != records.end() && !it->second.paused &&
                 !it->second.session.empty()) {
               // Word and PowerPoint can save within BeforeClose. Excel also
@@ -1025,7 +1046,7 @@ public:
                   // A user-initiated close must retain Word's normal native
                   // save/discard/cancel choice when our serializer is unusable.
                   // No native Save ran, no dirty flag or close argument changed.
-                  status = error.what();
+                  it->second.status = error.what();
                 } catch (...) {
                   for (UINT j = 0; j < args->cArgs; ++j)
                     if (args->rgvarg[j].vt == (VT_BOOL | VT_BYREF) && args->rgvarg[j].pboolVal)
@@ -1042,14 +1063,13 @@ public:
                   cancelled = true;
                 }
               if (cancelled) {
-                closing[documentKey(doc)] = doc;
-                closingFrames[documentKey(doc)] = closingFrame;
+                closing[key] = doc;
+                closingFrames[key] = closingFrame;
                 PostMessageW(window, WM_APP + 1, 0, 0);
               } else
                 process(doc, true);
             }
           } else {
-            auto it = records.find(documentKey(doc));
             if (it != records.end() && !it->second.session.empty() &&
                 !it->second.paused && it->second.inPlace) {
               auto &record = it->second;
@@ -1069,7 +1089,8 @@ public:
           break;
         }
     } catch (const std::exception &e) {
-      status = e.what();
+      auto it = records.find(key);
+      if (it != records.end()) it->second.status = e.what();
     }
     busy = false;
   }
@@ -1093,7 +1114,8 @@ public:
           if (!PostMessageW(originalFrame, WM_CLOSE, 0, 0)) savedCloseRequests.erase(pair.first);
         } else pair.second.method(L"Close");
       } catch (const std::exception &e) {
-        status = e.what();
+        auto it = records.find(pair.first);
+        if (it != records.end()) it->second.status = e.what();
       }
     }
     busy = false;

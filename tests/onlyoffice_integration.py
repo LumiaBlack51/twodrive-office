@@ -61,6 +61,8 @@ def stop_group(process):
         return False
 
     if alive():
+        if process is globals().get('app'):
+            print('Isolated editor group still active. Forced cleanup required.', flush=True)
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -77,8 +79,8 @@ def stop_group(process):
     assert not alive(), 'The dedicated integration-test process group did not exit'
     process._test_group_stopped = True
 
-def port():
-    with socket.socket() as s:
+def port(kind=socket.SOCK_STREAM):
+    with socket.socket(type=kind) as s:
         s.bind(('127.0.0.1', 0))
         return s.getsockname()[1]
 
@@ -97,6 +99,7 @@ mount.mkdir(exist_ok=True)
 settings = Settings(mount, mount / 'Office AutoSave', require_mount=False, bridge_token='isolated-test-token-only-' + 'x' * 32)
 bridge = make_server(Bridge(settings, state_root=root / 'state'), 0)
 delay_ack, ack_written, release_ack = threading.Event(), threading.Event(), threading.Event()
+second_ack, release_second = threading.Event(), threading.Event()
 base_handler = bridge.RequestHandlerClass
 
 class DelayedAcknowledgement(base_handler):
@@ -104,10 +107,14 @@ class DelayedAcknowledgement(base_handler):
         if data.get('status') == 'saved_local' and options.slow_save:
             options.slow_save = False
             time.sleep(1.2)
-        if data.get('status') == 'saved_local' and delay_ack.is_set():
+        if self.path.endswith('/snapshot') and data.get('status') == 'saved_local' and delay_ack.is_set():
             delay_ack.clear()
             ack_written.set()
             assert release_ack.wait(20), 'Test did not release the committed save acknowledgement'
+        elif (self.path.endswith('/snapshot') and data.get('status') == 'saved_local'
+              and ack_written.is_set() and not release_second.is_set()):
+            second_ack.set()
+            assert release_second.wait(20), 'Test did not release the second snapshot'
         return super().respond(status, data)
 
 bridge.RequestHandlerClass = DelayedAcknowledgement
@@ -180,6 +187,28 @@ def launch_args(args):
     script = 'unset WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS; export DISPLAY=' + shlex.quote(display) + ' XAUTHORITY=' + shlex.quote(str(auth)) + ' XDG_CONFIG_HOME=' + shlex.quote(str(config)) + ' XDG_DATA_HOME=' + shlex.quote(str(data)) + ' XDG_CACHE_HOME=' + shlex.quote(str(cache)) + '; exec desktopeditors ' + shlex.join(args)
     return opts + ['-c', script]
 
+def owns_listener(port, group, protocol):
+    # Check the kernel socket and the process group, not just the requested
+    # port. Never attach to a pre-existing editor's debugger.
+    listeners = set()
+    for family in (protocol, protocol + "6"):
+        for line in Path("/proc/net", family).read_text().splitlines()[1:]:
+            fields = line.split()
+            if int(fields[1].split(":")[1], 16) == port and (protocol == "udp" or fields[3] == "0A"):
+                listeners.add("socket:[" + fields[9] + "]")
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if os.getpgid(int(proc.name)) != group:
+                continue
+            for fd in (proc / "fd").iterdir():
+                if os.readlink(fd) in listeners:
+                    return True
+        except OSError:
+            continue
+    return False
+
 def close_test_window():
     """Send the window manager's close request only on our authenticated display."""
     environment = {**os.environ, 'DISPLAY': display, 'XAUTHORITY': str(auth)}
@@ -226,7 +255,7 @@ def close_test_window():
     finally:
         x11.XCloseDisplay(connection)
 
-instance = port()
+instance = port(socket.SOCK_DGRAM)
 debug = port()
 app = None
 tested = False
@@ -253,6 +282,8 @@ try:
             assert environment.get(b'DISPLAY') == display.encode(), 'Editor attempted to use an unexpected display'
             assert environment.get(b'XDG_CONFIG_HOME') == str(config).encode(), 'Editor profile is not isolated'
             assert environment.get(b'XDG_DATA_HOME') == str(data).encode(), 'Editor data is not isolated'
+            assert environment.get(b'XDG_CACHE_HOME') == str(cache).encode()
+            assert environment.get(b'XAUTHORITY') == str(auth).encode()
             actual_environment = True
         except (FileNotFoundError, PermissionError):
             continue
@@ -264,6 +295,9 @@ try:
             match = re.search(r'DevTools listening on ws://127\.0\.0\.1:(\d+)', (root / 'app.log').read_text())
             if match:
                 base = 'http://127.0.0.1:' + match.group(1)
+            if not (owns_listener(instance, app.pid, 'udp') and owns_listener(int(base.rsplit(':', 1)[1]), app.pid, 'tcp')):
+                time.sleep(0.5)
+                continue
             pages = json.load(urllib.request.urlopen(base + '/json', timeout=2))
             if len(pages) > 1:
                 break
@@ -309,7 +343,13 @@ try:
         if not editor_context:
             ws.close()
             continue
-        assert ev('AscDesktopEditor.LocalFileGetSaved()?AscDesktopEditor.LocalFileGetSourcePath():""', editor_context)['result']['result']['value'] == ('' if options.untitled else str(fixture)), 'Debug target is not the isolated test document'
+        for attempt in range(100):
+            native_path = ev('AscDesktopEditor.LocalFileGetSaved()?AscDesktopEditor.LocalFileGetSourcePath():""', editor_context)['result']['result']['value']
+            if native_path or options.untitled:
+                break
+            time.sleep(0.1)
+        assert native_path == ('' if options.untitled else str(fixture)), 'Debug target is not the isolated test document'
+
         ev('Array.from(document.querySelectorAll("iframe")).map(f=>({id:f.id,src:f.src}))', editor_context)
         call('Page.getFrameTree', {})
         plugin_context = None
@@ -330,14 +370,14 @@ try:
             print('Isolated contexts:', list(contexts.values()), flush=True)
         assert plugin_context, 'plugin iframe did not load'
         print('Initial plugin state:', ev('document.getElementById("status").textContent', plugin_context), flush=True)
-        detected = ev('document.getElementById("source").value', plugin_context)['result']['result']['value']
-        assert detected == ('' if options.untitled else str(fixture)), 'native path detection failed: ' + detected
-        print('PASS current source path is detected automatically', flush=True)
-        for attempt in range(30):
+        for attempt in range(100):
             startup = ev('({enabled:document.getElementById("enabled").checked,busy:document.getElementById("enabled").disabled,status:document.getElementById("status").textContent})', plugin_context)['result']['result']['value']
             if not startup['busy'] and not startup['status'].startswith('正在'):
                 break
             time.sleep(0.1)
+        detected = ev('document.getElementById("source").value', plugin_context)['result']['result']['value']
+        assert detected == ('' if options.untitled else str(fixture)), 'native path detection failed: ' + detected
+        print('PASS current source path is detected automatically', flush=True)
         assert startup['enabled'] == options.in_place, 'Wrong automatic startup policy: ' + str(startup)
         assert not list(mount.rglob('*.' + extension)) or options.in_place, 'Startup wrote an outside/untitled copy'
         if options.in_place:
@@ -376,12 +416,14 @@ try:
         command = commands[extension]
         ev('new Promise(resolve=>Asc.plugin.callCommand(function(){' + command + '},false,true,()=>resolve(true)))', plugin_context)
         ev('if(typeof Asc.editor.UpdateInterfaceState === "function")Asc.editor.UpdateInterfaceState()', editor_context)
-        for attempt in range(50):
+        for attempt in range(100):
             time.sleep(0.2)
             records = [record for record in bridge.bridge.local_saves.records if record.blob]
             if records:
                 break
-        assert records, 'Edits were not saved durably outside the mount'
+        if not records:
+            raise AssertionError('Edits were not saved durably outside the mount: ' +
+                                 str(ev('document.getElementById("status").textContent', plugin_context)))
         assert fixture.read_bytes() == original_bytes, 'Local autosave prematurely wrote the mount'
         assert all(record.blob.is_file() and mount not in record.blob.parents for record in records)
         for record in records:
@@ -443,45 +485,48 @@ try:
                 assert not any((b'ONLYOFFICE actual unsaved edits' in z.read(n) for n in z.namelist() if n.endswith('.xml')))
             print('PASS outside original remains unchanged', flush=True)
         if options.race:
+            # Keep the normal 180-second deadline while forcing the bridge
+            # to withhold the response to an automatic snapshot.
+            bridge.bridge.settings = settings
+            for record in bridge.bridge.local_saves.records:
+                record.settings = settings
             delay_ack.set()
             first = command.replace('ONLYOFFICE actual unsaved edits', 'Saved while acknowledgement is delayed')
             second = command.replace('ONLYOFFICE actual unsaved edits', 'New edits during the delayed save')
             ev('new Promise(resolve=>Asc.plugin.callCommand(function(){' + first + '},false,true,()=>resolve(true)))', plugin_context)
-            ev('Asc.editor.UpdateInterfaceState()', editor_context)
-            ev('document.getElementById("save-now").click()', plugin_context)
+            ev('if(typeof Asc.editor.UpdateInterfaceState === "function")Asc.editor.UpdateInterfaceState()', editor_context)
             assert ack_written.wait(15), 'Bridge did not reach the committed save acknowledgement'
             ev('new Promise(resolve=>Asc.plugin.callCommand(function(){' + second + '},false,true,()=>resolve(true)))', plugin_context)
-            ev('Asc.editor.UpdateInterfaceState()', editor_context)
+            ev('if(typeof Asc.editor.UpdateInterfaceState === "function")Asc.editor.UpdateInterfaceState()', editor_context)
             ev('window.testNativeSignals=[]', editor_context)
+            ev('document.getElementById("save-now").click()', plugin_context)
+            # Hold the next acknowledgement as well, so even a short-lived
+            # incorrect clean signal from the old response is observable.
             release_ack.set()
-            for attempt in range(20):
-                time.sleep(0.05)
-                status = ev('document.getElementById("status").textContent', plugin_context)['result']['result']['value']
-                if '新修改仍待保存' in status:
-                    break
-            else:
-                raise AssertionError('The stale acknowledgement incorrectly reported the latest edit as saved: ' + status)
+            assert second_ack.wait(10), 'Latest snapshot never reached the bridge'
             state = ev('({modified:Asc.editor.isDocumentModified(),nativeDirty:window.testNativeDirty,cleared:window.testNativeSignals.includes(false)})', editor_context)['result']['result']['value']
             assert state == {'modified': True, 'nativeDirty': True, 'cleared': False}, 'Stale save cleared new edits: ' + str(state)
+            assert files[0].read_bytes() == idle_fingerprint[2], 'Stale save committed an older version'
             print('PASS delayed acknowledgement never clears a newer real edit', flush=True)
-            for attempt in range(40):
-                time.sleep(0.25)
-                status = ev('document.getElementById("status").textContent', plugin_context)['result']['result']['value']
-                if '编辑器状态已更新' in status:
+            release_second.set()
+            for attempt in range(60):
+                time.sleep(0.1)
+                with zipfile.ZipFile(files[0]) as z:
+                    content = b"".join(z.read(n) for n in z.namelist() if n.endswith(".xml"))
+                if b"New edits during the delayed save" in content:
                     break
+                assert b"Saved while acknowledgement is delayed" not in content, "Save now published a stale snapshot"
             else:
-                raise AssertionError('New edit was not retried: ' + status)
-            for record in bridge.bridge.local_saves.records:
-                record.publish(force=True)
-            with zipfile.ZipFile(files[0]) as z:
-                assert any(b'New edits during the delayed save' in z.read(name) for name in z.namelist() if name.endswith('.xml'))
-            print('PASS newer edit is subsequently committed and acknowledged', flush=True)
+                raise AssertionError("Save now did not submit the latest edit before the periodic deadline")
+            assert not bridge.bridge.local_saves.pending()
+            assert not ev('Asc.editor.isDocumentModified()', editor_context)['result']['result']['value']
+            print('PASS Save now during delayed acknowledgement commits the newer edit immediately', flush=True)
             # The bridge writes successfully, but the caller loses the reply.
             # A retry without further typing must use a fresh submission version.
             ev('window.testFetch=window.fetch;window.fetch=async function(...args){const response=await window.testFetch(...args);if(String(args[0]).endsWith("/snapshot")&&response.ok){window.fetch=window.testFetch;throw new Error("Test: committed save reply lost");}return response;}', plugin_context)
             lost_reply_edit = command.replace('ONLYOFFICE actual unsaved edits', 'Edit saved after a lost reply')
             ev('new Promise(resolve=>Asc.plugin.callCommand(function(){' + lost_reply_edit + '},false,true,()=>resolve(true)))', plugin_context)
-            ev('Asc.editor.UpdateInterfaceState()', editor_context)
+            ev('if(typeof Asc.editor.UpdateInterfaceState === "function")Asc.editor.UpdateInterfaceState()', editor_context)
             ev('document.getElementById("save-now").click()', plugin_context)
             for attempt in range(40):
                 time.sleep(0.1)
@@ -495,12 +540,11 @@ try:
             for attempt in range(60):
                 time.sleep(0.1)
                 status = ev('document.getElementById("status").textContent', plugin_context)['result']['result']['value']
-                if '编辑器状态已更新' in status:
+                if status.startswith('已提交'):
                     break
             else:
                 raise AssertionError('Lost-reply retry could not acknowledge without another edit: ' + status)
-            for record in bridge.bridge.local_saves.records:
-                record.publish(force=True)
+            assert not bridge.bridge.local_saves.pending()
             with zipfile.ZipFile(files[0]) as z:
                 assert any(b'Edit saved after a lost reply' in z.read(name) for name in z.namelist() if name.endswith('.xml'))
             print('PASS lost acknowledgement retains the warning and retries without further edits', flush=True)
@@ -550,7 +594,7 @@ try:
             time.sleep(0.3)
             close_command = command.replace('ONLYOFFICE actual unsaved edits', 'Pending revision on native close')
             ev('new Promise(resolve=>Asc.plugin.callCommand(function(){' + close_command + '},false,true,()=>resolve(true)))', plugin_context)
-            ev('Asc.editor.UpdateInterfaceState()', editor_context)
+            ev('if(typeof Asc.editor.UpdateInterfaceState === "function")Asc.editor.UpdateInterfaceState()', editor_context)
             for attempt in range(70):
                 time.sleep(0.2)
                 if bridge.bridge.local_saves.pending() and not ev('Asc.editor.isDocumentModified()', editor_context)['result']['result']['value']:
@@ -596,9 +640,15 @@ try:
     assert tested, 'No editor completed the actual save test'
     if not pages:
         print((root / 'app.log').read_text()[-3000:], flush=True)
-    time.sleep(1)
+    if options.in_place:
+        assert app.wait(timeout=15) == 0, "Isolated editor did not exit normally"
+        tree = subprocess.check_output(["xwininfo", "-root", "-tree"],
+                                       env={**os.environ, "DISPLAY": display, "XAUTHORITY": str(auth)}, text=True)
+        assert '"DesktopEditors" "ONLYOFFICE"' not in tree, "Test editor window still present"
+        print("PASS isolated editor window closed and process exited naturally", flush=True)
 finally:
     release_ack.set()
+    release_second.set()
     if not tested and (root / 'app.log').exists():
         print('Isolated application diagnostics:', (root / 'app.log').read_text()[-2500:], flush=True)
     if app:
