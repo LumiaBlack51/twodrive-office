@@ -233,10 +233,15 @@ class DocumentState(unohelper.Base, XModifyListener):
                 validate_document(content, self.plan.extension)
                 digest = document_content_digest(content, self.plan.extension)
                 if digest != self.content_digest:
+                    # Directory sync may fail after pending.json was replaced.
+                    # A subsequent undo must then stage the model again.
+                    self.content_digest = None
                     self.local.stage(content)
                     self.content_digest = digest
                 elif self.local.blob:
                     self.local.verify_blob()
+                elif self.local.manifest.exists():
+                    raise SaveError("暂存清单与当前版本不符，已保留恢复数据")
             if self.plan.in_place:
                 self.document.setModified(False)
             self.pending.succeeded(revision, now)

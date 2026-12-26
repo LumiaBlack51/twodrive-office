@@ -129,6 +129,22 @@ class SavePolicyTests(unittest.TestCase):
             atomic_write(self.settings, plan, docx('final'), None)
         self.assertEqual(observed, [True])
 
+    def test_publication_rejects_same_inode_edit_even_with_matching_size_and_mtime(self):
+        plan = self.plan()
+        real_replace = os.replace
+        original = b"A" * (256 * 1024) + b"A"
+        edited = original[:-1] + b"B"
+
+        def edit_after_rename(source, target):
+            real_replace(source, target)
+            written = target.stat()
+            target.write_bytes(edited)
+            os.utime(target, ns=(written.st_atime_ns, written.st_mtime_ns))
+
+        with patch("os.replace", side_effect=edit_after_rename), self.assertRaises(SaveError):
+            atomic_write(self.settings, plan, original, None)
+        self.assertEqual(plan.target.read_bytes(), edited)
+
     def test_symlink_target_and_format_mismatch(self):
         plan = self.plan()
         plan.target.parent.mkdir()
@@ -300,6 +316,34 @@ class BridgeTests(unittest.TestCase):
             archive.writestr("word/_rels/document.xml.rels", '<Relationships><Relationship Target="media/image1.png"/></Relationships>')
         with self.assertRaises(SaveError):
             validate_document(content.getvalue(), "docx")
+
+    def test_main_part_must_parse_through_eof_across_formats(self):
+        for extension, name, kind in (("xlsx", "xl/workbook.xml", None),
+                                      ("pptx", "ppt/presentation.xml", None),
+                                      ("odt", "content.xml", "text"),
+                                      ("ods", "content.xml", "spreadsheet"),
+                                      ("odp", "content.xml", "presentation")):
+            main = b"<document>" + b"x" * (256 * 1024)
+            for complete in (True, False):
+                with self.subTest(extension=extension, complete=complete):
+                    content = io.BytesIO()
+                    with zipfile.ZipFile(content, "w", zipfile.ZIP_DEFLATED) as archive:
+                        if kind:
+                            archive.writestr("mimetype", "application/vnd.oasis.opendocument." + kind)
+                        else:
+                            archive.writestr("[Content_Types].xml", "<Types/>")
+                        archive.writestr(name, main + (b"</document>" if complete else b"</doc"))
+                    if complete:
+                        validate_document(content.getvalue(), extension)
+                    else:
+                        with self.assertRaisesRegex(SaveError, "XML"):
+                            validate_document(content.getvalue(), extension)
+
+    def test_unreadable_main_part_is_a_save_failure(self):
+        payload = docx()
+        with patch.object(zipfile.ZipFile, "open", side_effect=RuntimeError("encrypted member")), \
+                self.assertRaises(SaveError):
+            validate_document(payload, "docx")
 
     def test_native_origins_receive_exact_cors_header(self):
         server = make_server(Bridge(self.settings), port=0)

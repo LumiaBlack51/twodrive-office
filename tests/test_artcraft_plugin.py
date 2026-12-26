@@ -127,6 +127,43 @@ class PluginTests(unittest.TestCase):
         self.runtime.tick()
         self.assertEqual(state.plan.target.read_bytes(), newer)
 
+    def test_changing_interval_keeps_the_start_of_the_pending_batch(self):
+        for old, new in ((180, 5), (5, 180), (5, 5)):
+            with self.subTest(old=old, new=new):
+                directory = str(self.mount / f"{old}-{new}")
+                self.now = 0
+                self.enable(interval=old, directory=directory)
+                self.runtime.tick()
+                target = self.state().plan.target
+                self.now = 1
+                self.enable(interval=new, directory=directory)
+                self.assertEqual(self.command("status")["result"]["interval"], new)
+                latest = package(text=directory)
+                self.source.write_bytes(latest)
+                for self.now in range(2, new):
+                    self.runtime.tick()
+                    self.assertFalse(target.exists(), self.now)
+                self.now = new
+                self.runtime.tick()
+                self.assertEqual(target.read_bytes(), latest)
+                self.command("pause")
+                self.runtime.tick()
+
+    def test_shortened_interval_does_not_bypass_publication_backoff(self):
+        self.enable(interval=5)
+        self.runtime.tick()
+        self.now = 5
+        with patch("twodrive_office.local_save.atomic_write", side_effect=OSError("busy")):
+            self.runtime.tick()
+        self.assertIn("busy", self.state().error)
+        self.now = 6
+        self.enable(interval=1)
+        self.runtime.tick()
+        self.assertFalse(self.state().plan.target.exists())
+        self.now = 7
+        self.runtime.tick()
+        self.assertEqual(self.state().plan.target.read_bytes(), self.source.read_bytes())
+
     def fail_cleanup(self, path):
         unlink = Path.unlink
         def fail(current, *args, **kwargs):

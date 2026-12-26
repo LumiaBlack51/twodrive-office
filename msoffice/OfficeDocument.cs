@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 
 namespace TwoDrive.Office
 {
-    public sealed class OfficeDocument : IDocument
+    public sealed class OfficeDocument : IDocument, IHostReadiness
     {
         readonly dynamic application;
         readonly dynamic document;
@@ -24,6 +24,20 @@ namespace TwoDrive.Office
         public string Key { get { return key; } }
         public string FullName { get { return (string)document.FullName; } }
         public bool Saved { get { return Convert.ToInt32(document.Saved) != 0; } }
+        public string BusyStatus
+        {
+            get
+            {
+                if (host == "Excel" && (!Convert.ToBoolean(application.Ready)
+                    || Convert.ToInt32(application.CalculationState) != 0))
+                    return "自动保存已开启，正在等待 Excel 就绪";
+                if (host == "Word" && Convert.ToInt32(application.BackgroundSavingStatus) != 0)
+                    return "自动保存已开启，正在等待 Word 完成后台保存";
+                if (host == "PowerPoint" && Convert.ToInt32(application.SlideShowWindows.Count) != 0)
+                    return "自动保存已开启，正在等待幻灯片放映结束";
+                return null;
+            }
+        }
         public bool Eligible
         {
             get
@@ -37,18 +51,14 @@ namespace TwoDrive.Office
                 if (host == "Word")
                     return extension == ".docx" && !Convert.ToBoolean(document.HasPassword)
                         && Convert.ToInt32(document.ProtectionType) == -1
-                        && Convert.ToInt32(application.BackgroundSavingStatus) == 0
                         && (Convert.ToInt32(document.SaveFormat) == 12 || Convert.ToInt32(document.SaveFormat) == 16);
                 if (host == "Excel")
                     return extension == ".xlsx" && !Convert.ToBoolean(document.HasPassword)
                         && !Convert.ToBoolean(document.MultiUserEditing)
-                        && Convert.ToBoolean(application.Ready)
-                        && Convert.ToInt32(application.CalculationState) == 0
                         && Convert.ToInt32(document.FileFormat) == 51;
                 // PowerPoint's Password getter returns a mask even without a
                 // password, and Presentation has no FileFormat property.
-                return extension == ".pptx" && PlainPresentation(FullName)
-                    && Convert.ToInt32(application.SlideShowWindows.Count) == 0;
+                return host == "PowerPoint" && extension == ".pptx" && PlainPresentation(FullName);
             }
         }
         static bool PlainPresentation(string path)

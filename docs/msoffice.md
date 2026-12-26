@@ -1,6 +1,6 @@
 # Microsoft Office Windows preview
 
-**Source preview · assembly 0.4.0.0, file version 0.4.0.1.** This native Windows add-in requires a production TwoDrive Development CFAPI root bound to your account. The installer checks the root identity before changing registration. Build the add-in on Windows with the steps below. The Linux release assets cover other editors.
+**Source preview · assembly 0.4.0.0, file version 0.4.0.2.** This native Windows add-in requires a production TwoDrive Development CFAPI root bound to your account. The installer checks the root identity before changing registration. Build the add-in on Windows with the steps below. The Linux release assets cover other editors.
 
 The add-in saves existing named DOCX/XLSX/PPTX documents inside its configured root
 using each editor's own Save operation, normally every 30 seconds. It runs on the
@@ -9,6 +9,11 @@ and retains the editor's unsaved state when a save is refused, cancelled or fail
 TwoDrive's ribbon provides per-document pause and Save now. A local save does not
 claim a completed cloud upload. Office's ordinary close/save prompt remains active
 for edits not yet saved by the timer. It never sets `Saved=true` itself.
+
+While Excel is busy or calculating, the ribbon keeps AutoSave enabled for an
+eligible workbook and shows that it is waiting. Both periodic and immediate
+saves wait for readiness. A manual pause stays in effect when Excel becomes
+ready again.
 
 This preview does not export copies of unnamed/outside-root documents, implement
 the earlier plugins' three-minute private-snapshot queue, or replace Office's

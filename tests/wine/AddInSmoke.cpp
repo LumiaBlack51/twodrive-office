@@ -10,6 +10,8 @@ struct FakeDispatch : IDispatch {
   long alerts = -1;
   int exports = 0, deferred = 0, nativeSaves = 0;
   int invalidations = 0;
+  bool saved = false;
+  std::wstring model, path;
   std::wstring fileName = L"Synthetic.docx";
   IDispatch *activeDocument = nullptr;
   std::vector<IDispatch *> documents;
@@ -59,6 +61,10 @@ struct FakeDispatch : IDispatch {
     if (name == L"Invalidate") { ++invalidations; return S_OK; }
     if (name == L"WordOpenXML") {
       ++exports;
+      if (exportError == S_OK) {
+        result->vt = VT_BSTR;
+        result->bstrVal = SysAllocString(model.c_str());
+      }
       if (exportError == DISP_E_EXCEPTION) {
         info->pvReserved = this;
         info->pfnDeferredFillIn = fill;
@@ -71,15 +77,102 @@ struct FakeDispatch : IDispatch {
     }
     if (name == L"Path" || name == L"FullName" || name == L"Name") {
       result->vt = VT_BSTR;
-      result->bstrVal = SysAllocString(name == L"Path" ? L"" : fileName.c_str());
+      result->bstrVal = SysAllocString(name == L"Path" ? path.c_str() : fileName.c_str());
     } else {
       result->vt = VT_I4;
-      result->lVal = name == L"ProtectionType" ? -1 : name == L"DisplayAlerts" ? alerts : 0;
+      result->lVal = name == L"ProtectionType" ? -1 : name == L"DisplayAlerts" ? alerts :
+                     name == L"Saved" ? saved : 0;
     }
     return S_OK;
   }
 };
 struct AddInSmoke {
+  static void connectEvents(AddIn &addin) {
+    METHODDATA methods[3]{};
+    methods[0].szName = const_cast<wchar_t *>(L"DocumentBeforeClose");
+    methods[1].szName = const_cast<wchar_t *>(L"DocumentBeforeSave");
+    methods[2].szName = const_cast<wchar_t *>(L"WorkbookBeforeClose");
+    for (int i = 0; i < 3; ++i) {
+      methods[i].dispid = i + 1; methods[i].iMeth = i;
+      methods[i].cc = CC_STDCALL; methods[i].wFlags = DISPATCH_METHOD; methods[i].vtReturn = VT_EMPTY;
+    }
+    INTERFACEDATA description{methods, 3};
+    ITypeInfo *coclass = nullptr;
+    check(CreateDispTypeInfo(&description, LOCALE_USER_DEFAULT, &coclass));
+    HREFTYPE reference;
+    check(coclass->GetRefTypeOfImplType(0, &reference));
+    check(coclass->GetRefTypeInfo(reference, &addin.eventType));
+    coclass->Release();
+  }
+  static void checkCopy() {
+    FakeDispatch app, document;
+    D doc(&document);
+    std::string staged, published;
+    int flushes = 0;
+    AddIn addin;
+    connectEvents(addin);
+    addin.app = D(&app); addin.host = L"Word"; addin.settingsReady = true;
+    app.activeDocument = &document;
+    document.path = L"Z:\\source";
+    document.fileName = document.path + L"\\Synthetic.docx";
+    auto &record = addin.records[doc.key()];
+    record.identity = doc; record.session = "copy";
+    record.source = "/source/Synthetic.docx";
+    record.lastHeartbeat = GetTickCount64(); record.due = record.lastHeartbeat + 180000;
+    addin.http.testRequest = [&](const std::string &path, const std::string &body) -> std::string {
+      if (path == "/wine-path") return R"({"path":"/source/Synthetic.docx"})";
+      if (path == "/sessions/copy/office") {
+        staged = body;
+        return R"({"unchanged":false})";
+      }
+      if (path == "/sessions/copy/flush") { published = staged; ++flushes; }
+      return "{}";
+    };
+    VARIANT_BOOL cancelled = VARIANT_FALSE;
+    V args[2]; args[0].vt = VT_BOOL | VT_BYREF; args[0].pboolVal = &cancelled; args[1] = V(doc.p);
+    DISPPARAMS params{args, nullptr, 2, 0};
+    document.exportError = S_OK;
+    document.model = L"A";
+    addin.stage(doc, record);
+    document.model = L"B";
+    addin.event(2, &params); // Ctrl+S while the first transfer is outstanding.
+    document.saved = true;
+    check(addin.Invoke(12, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, nullptr, nullptr, nullptr, nullptr));
+    require(published == "B" && flushes == 1 && document.exports == 2,
+            "Save now flushed an older copy after Ctrl+S");
+    require(record.status.find("已保存至 TwoDrive") != std::string::npos && !document.nativeSaves,
+            "Copy did not report successful publication independently of native Save");
+
+    document.model = L"C";
+    addin.event(2, &params);
+    record.lastCaptureAttempt = 0; record.due = 0;
+    addin.process(doc);
+    addin.finishTransfer(record, true);
+    addin.process(doc);
+    require(published == "C" && flushes == 2, "Timer missed a native save on a clean source");
+
+    document.model = L"D"; document.saved = false;
+    addin.stage(doc, record);
+    document.model = L"E"; document.saved = true; // Even if no event was delivered.
+    addin.event(1, &params);
+    require(!cancelled && published == "E" && flushes == 3, "Close flushed an unverified copy");
+    document.exportError = E_FAIL;
+    check(addin.Invoke(12, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, nullptr, nullptr, nullptr, nullptr));
+    require(record.status.find("80004005") != std::string::npos && flushes == 3,
+            "Failed copy export reported success or published an older snapshot");
+    auto exports = document.exports;
+    addin.host = L"Excel";
+    addin.event(3, &params);
+    require(cancelled && addin.closing.count(doc.key()), "Clean Excel copy did not defer its final SaveCopyAs");
+    addin.closing.clear();
+    MSG queued;
+    PeekMessageW(&queued, nullptr, WM_APP + 1, WM_APP + 1, PM_REMOVE);
+    record.inPlace = true;
+    cancelled = VARIANT_FALSE;
+    addin.event(3, &params);
+    require(!cancelled && addin.closing.empty() && document.exports == exports,
+            "Clean in-place Excel should close without export or deferral");
+  }
   static void checkStatus(bool reverse) {
     FakeDispatch app, ribbon, a, b;
     a.fileName = L"A.docx";
@@ -130,6 +223,7 @@ struct AddInSmoke {
             "A closed document leaked its status");
   }
   static void run() {
+    checkCopy();
     checkStatus(false);
     checkStatus(true);
     Record pacing;
@@ -213,16 +307,7 @@ struct AddInSmoke {
     require(document.exports == before + 1, "Paused serializer kept retrying");
     require(document.nativeSaves == 0 && doc.num(L"Saved") == 0, "Export failure saved or acknowledged document");
 
-    METHODDATA method = {};
-    method.szName = const_cast<wchar_t *>(L"DocumentBeforeClose");
-    method.dispid = 1; method.cc = CC_STDCALL; method.wFlags = DISPATCH_METHOD; method.vtReturn = VT_EMPTY;
-    INTERFACEDATA description{&method, 1};
-    ITypeInfo *coclass = nullptr;
-    check(CreateDispTypeInfo(&description, LOCALE_USER_DEFAULT, &coclass));
-    HREFTYPE reference;
-    check(coclass->GetRefTypeOfImplType(0, &reference));
-    check(coclass->GetRefTypeInfo(reference, &addin.eventType));
-    coclass->Release();
+    connectEvents(addin);
     BSTR eventName = nullptr;
     check(addin.eventType->GetDocumentation(1, &eventName, nullptr, nullptr, nullptr));
     require(eventName && std::wstring(eventName) == L"DocumentBeforeClose", "Synthetic event type has the wrong name");
@@ -248,7 +333,7 @@ struct AddInSmoke {
     before = document.exports;
     addin.process(doc);
     require(document.exports == before, "Failed capture was retried before five seconds");
-    puts("PASS per-document ribbon status, COM errors, paused export, retained revision, native close and retry pacing");
+    puts("PASS copy after Ctrl+S, per-document status, COM errors, paused export, retained revision, native close and retry pacing");
   }
 };
 int main() {

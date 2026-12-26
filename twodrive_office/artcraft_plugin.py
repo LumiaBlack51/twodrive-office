@@ -26,7 +26,7 @@ from .bridge import MAX_CONTENT, validate_document
 from .local_save import BlobCleanup, LocalSaveQueue, durable_replace, read_verified_blob, state_directory
 from .policy import Settings, SaveError, SavePlan, check_source, fingerprint, normalized, plan_save, within
 
-VERSION = "0.2.0-preview.5"
+VERSION = "0.2.0-preview.6"
 APPS = {"wordcraft": {"docx", "odt"}, "gridcraft": {"xlsx", "ods"}, "deckcraft": {"pptx", "odp"}}
 MAX_LINE = 2 * 1024 * 1024
 MAX_DOCUMENTS = 100
@@ -247,7 +247,11 @@ class Copies:
                 raise SaveError("插件已关闭")
             previous = self.active.get(info["id"])
             if previous and previous.source == source and previous.plan == plan:
-                previous.record.settings = settings
+                record = previous.record
+                if record.blob and not record.cleanup_only:
+                    # Keep the first staging time and any publication backoff.
+                    record.due_at += interval - record.settings.sync_interval_seconds
+                record.settings = settings
                 previous.info = info
                 return previous
             if len(self.active) + len(self.retired) >= MAX_DOCUMENTS:

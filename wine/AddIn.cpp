@@ -2,6 +2,9 @@
 #include <cstdio>
 #include <algorithm>
 #include <exception>
+#ifdef TWODRIVE_TEST_ACCESS
+#include <functional>
+#endif
 #include <map>
 #include <memory>
 #include <set>
@@ -48,6 +51,9 @@ struct WordSnapshotError : std::runtime_error {
                            std::string(error.what())) {}
 };
 struct Http {
+#ifdef TWODRIVE_TEST_ACCESS
+  std::function<std::string(const std::string &, const std::string &)> testRequest;
+#endif
   int port = 0;
   std::string token;
   std::wstring wakeDirectory;
@@ -63,7 +69,10 @@ struct Http {
   std::string request(const wchar_t *verb, const std::string &path,
                       const std::string &body = {},
                       const std::string &headers = {}, HANDLE upload = INVALID_HANDLE_VALUE) {
-    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.5",
+#ifdef TWODRIVE_TEST_ACCESS
+    if (testRequest) return testRequest(path, body);
+#endif
+    Internet session(WinHttpOpen(L"TwoDrive-Wine/0.3.6",
                                  WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr,
                                  0));
     WinHttpSetTimeouts(session.h, 2000, 2000, 5000, 5000);
@@ -194,6 +203,7 @@ struct Record {
   std::string session, source;
   std::string status = waitingStatus;
   bool paused = false, inPlace = false, nativeObserved = false;
+  bool copyStale = false;
   unsigned long long revision = 0;
   ULONGLONG due = 0, lastStage = 0, lastCaptureAttempt = 0,
             lastHeartbeat = 0, lastAutoCheck = 0;
@@ -211,6 +221,12 @@ struct Record {
 
   DWORD captureInput = 0;
   bool quietSnapshot = false;
+
+  bool needsCopyCapture(bool force, bool manual = false) const {
+    // Saved only describes the original. Recheck an active copy at flush
+    // boundaries even if Office omitted the source's save notification.
+    return !inPlace && (copyStale || dirtySince || (force && (manual || revision)));
+  }
 
   bool timerCaptureDue(ULONGLONG now, bool recentInput, DWORD inputStamp = 0) const {
     if (lastCaptureAttempt && now - lastCaptureAttempt < 5000) return false;
@@ -470,6 +486,9 @@ class AddIn : public Ext, public Ribbon {
     if (result != WAIT_OBJECT_0) throw std::runtime_error("Cannot check snapshot transfer");
     auto job = std::move(record.transfer);
     if (job->error) {
+      // A lost acknowledgement can leave the bridge holding a newer copy
+      // than our cached digest. Retry through the bridge even on an undo.
+      if (!record.inPlace) record.copyStale = true;
       try { std::rethrow_exception(job->error); }
       catch (const BridgeUnavailable &) {
         if (job->native && !record.savedFile) {
@@ -495,7 +514,7 @@ class AddIn : public Ext, public Ribbon {
       record.lastSnapshot = std::move(job->checksum);
       record.lastStage = GetTickCount64();
     }
-    record.status = "已本地保存，待提交 TwoDrive";
+    record.status = record.copyStale ? "等待更新 TwoDrive 副本" : "已本地保存，待提交 TwoDrive";
     return true;
   }
   void close(Record &record) {
@@ -509,8 +528,8 @@ class AddIn : public Ext, public Ribbon {
     } catch (...) { /* Server retains durable pending data. */
     }
   }
-  void stage(const D &doc, Record &record) {
-    if (doc.num(L"Saved") != 0)
+  void stage(const D &doc, Record &record, bool force = false) {
+    if (record.inPlace && doc.num(L"Saved") != 0)
       return;
     if (!eligible(doc))
       throw std::runtime_error("文档只读、受保护或格式不受支持");
@@ -538,10 +557,12 @@ class AddIn : public Ext, public Ribbon {
         "\r\nX-TwoDrive-Revision: " + std::to_string(++record.revision) +
         "\r\nX-TwoDrive-Encoding: " + (host == L"Word" ? "flatopc" : "ooxml") +
         "\r\n";
-    if (GetTickCount64() - record.lastStage < 10000)
+    if ((record.inPlace || (!force && !record.copyStale)) &&
+        GetTickCount64() - record.lastStage < 10000)
       job->previous = record.lastSnapshot;
     job->start();
     record.transfer = std::move(job);
+    record.copyStale = false;
     record.dirtySince = 0;
     record.status = "正在写入本地恢复版本";
   }
@@ -650,6 +671,7 @@ class AddIn : public Ext, public Ribbon {
       rec.sessionName = name;
       rec.savedFile.reset();
       rec.nativeObserved = false;
+      rec.copyStale = false;
       rec.lastSnapshot.clear();
       rec.lastStage = 0;
       rec.lastCaptureAttempt = 0;
@@ -682,7 +704,7 @@ class AddIn : public Ext, public Ribbon {
       if (!finishTransfer(rec, force)) return;
     }
     const auto now = GetTickCount64();
-    if (doc.num(L"Saved") == 0) {
+    if (doc.num(L"Saved") == 0 || rec.needsCopyCapture(force, manual)) {
       if (!rec.dirtySince) rec.dirtySince = now;
       LASTINPUTINFO input{sizeof(input), 0};
       bool typing = GetLastInputInfo(&input) && DWORD(now - input.dwTime) < 1500;
@@ -690,10 +712,10 @@ class AddIn : public Ext, public Ribbon {
       // capture again so edits made during the older transfer reach the file.
       if (force || (!hadTransfer && rec.timerCaptureDue(now, typing, input.dwTime))) {
         rec.captureInput = input.dwTime;
-        stage(doc, rec);
+        stage(doc, rec, force);
         if (!finishTransfer(rec, force)) return;
-      } else if (!hadTransfer && now >= rec.due) {
-        // Preserve the most recent edits in copy mode before publishing.
+      } else if (rec.copyStale || (!hadTransfer && now >= rec.due)) {
+        // A source save during the previous transfer still needs a capture.
         return;
       }
     } else {
@@ -796,7 +818,7 @@ public:
         if (result) {
           result->vt = VT_BSTR;
           result->bstrVal =
-              SysAllocString(wide(id == 16 ? "0.3.5" : activeStatus()).c_str());
+              SysAllocString(wide(id == 16 ? "0.3.6" : activeStatus()).c_str());
         }
         return S_OK;
       }
@@ -1038,9 +1060,9 @@ public:
             if (it != records.end() && !it->second.paused &&
                 !it->second.session.empty()) {
               // Word and PowerPoint can save within BeforeClose. Excel also
-              // needs no deferral after a successful native save. Preserve
-              // the original application/window-close request in these cases.
-              if (host != L"Excel" || doc.num(L"Saved")) {
+              // needs no deferral after a successful in-place save. A copy
+              // can still need SaveCopyAs, which must run after BeforeClose.
+              if (host != L"Excel" || (doc.num(L"Saved") && !it->second.needsCopyCapture(true))) {
                 try { process(doc, true); }
                 catch (const WordSnapshotError &error) {
                   // A user-initiated close must retain Word's normal native
@@ -1070,9 +1092,16 @@ public:
                 process(doc, true);
             }
           } else {
-            if (it != records.end() && !it->second.session.empty() &&
-                !it->second.paused && it->second.inPlace) {
+            if (it != records.end() && !it->second.session.empty() && !it->second.paused) {
               auto &record = it->second;
+              if (!record.inPlace) {
+                // Never acknowledge the original as the independent copy.
+                // Defer export until outside Office's save callback.
+                record.copyStale = true;
+                record.quietSnapshot = false;
+                record.status = "等待更新 TwoDrive 副本";
+                break;
+              }
               if (n == L"PresentationSave" || n == L"WorkbookAfterSave") {
                 bool success = n == L"PresentationSave";
                 for (UINT j = 0; j < args->cArgs; ++j)

@@ -23,12 +23,12 @@
             this.pendingFlush = null;
             this.forceNext = false;
         }
-        start(dirty = true) {
+        start(dirty = true, pendingFlush = null) {
             this.generation++;
             this.enabled = true;
             this.lastBytes = null;
             this.lastResult = null;
-            this.pendingFlush = null;
+            this.pendingFlush = pendingFlush;
             this.forceNext = false;
             this.failures = this.retryAt = 0;
             if (dirty) this.changed();

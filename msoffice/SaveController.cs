@@ -26,9 +26,11 @@ namespace TwoDrive.Office
         {
             public string Path;
             public string Status = WaitingStatus;
+            public string BusyStatus;
             public Stamp Expected;
             public DateTime Due;
-            public bool Paused, Failed, Eligible;
+            public bool Paused, Failed;
+            public bool? Eligible;
 
             public bool CheckStamp(Stamp current)
             {
@@ -43,6 +45,8 @@ namespace TwoDrive.Office
         readonly TimeSpan interval;
         bool saving;
         internal const string WaitingStatus = "等待 TwoDrive 内已命名的文档";
+        const string EnabledStatus = "此文档自动保存已开启";
+        const string UnsupportedStatus = "此文档暂不支持自动保存，请手动保存";
         public SaveController(IRootGuard guard, int seconds)
         {
             if (seconds < 5 || seconds > 3600) throw new ArgumentOutOfRangeException("seconds");
@@ -53,7 +57,7 @@ namespace TwoDrive.Office
         public string StatusFor(IDocument document)
         {
             Session state;
-            return sessions.TryGetValue(document.Key, out state) ? state.Status : WaitingStatus;
+            return sessions.TryGetValue(document.Key, out state) ? state.BusyStatus ?? state.Status : WaitingStatus;
         }
 
         public bool IsPaused(IDocument document)
@@ -67,7 +71,7 @@ namespace TwoDrive.Office
             {
                 guard.Validate(document.FullName);
                 Session state;
-                return sessions.TryGetValue(document.Key,out state) && state.Eligible && !state.Paused;
+                return sessions.TryGetValue(document.Key,out state) && state.Eligible == true && !state.Paused;
             }
             catch (Exception) { return false; }
         }
@@ -80,7 +84,8 @@ namespace TwoDrive.Office
                 sessions.Add(document.Key, state);
             }
             state.Paused = paused;
-            state.Status = paused ? "此文档自动保存已暂停" : "此文档自动保存已开启";
+            state.BusyStatus = null;
+            state.Status = paused ? "此文档自动保存已暂停" : state.Eligible == false ? UnsupportedStatus : EnabledStatus;
         }
         public void ForgetExcept(HashSet<string> open)
         {
@@ -100,6 +105,7 @@ namespace TwoDrive.Office
                     sessions.Add(document.Key, state);
                 }
                 if (state.Paused) return;
+                state.BusyStatus = null;
                 string path = document.FullName;
                 guard.Validate(path);
                 var stamp = Stamp.Read(path);
@@ -115,11 +121,19 @@ namespace TwoDrive.Office
                     state.Path = path;
                     state.Expected = stamp;
                     state.Due = now + interval;
-                    state.Eligible = document.Eligible;
                 }
                 // Office's clean flag says nothing about external writes. Only
                 // a confirmed Save below may advance this session's baseline.
                 if (!state.CheckStamp(stamp)) return;
+                // Keep the original stamp if the first eligibility probe throws.
+                // Retry the probe without accepting a later disk version.
+                if (!state.Eligible.HasValue)
+                {
+                    state.Eligible = document.Eligible;
+                    state.Status = state.Eligible.Value ? EnabledStatus : UnsupportedStatus;
+                }
+                var host = document as IHostReadiness;
+                if (state.Eligible.Value && host != null) state.BusyStatus = host.BusyStatus;
                 if (document.Saved)
                 {
                     state.Due = now + interval;
@@ -128,15 +142,20 @@ namespace TwoDrive.Office
                     state.Failed = false;
                     return;
                 }
-                if (!force && now < state.Due) return;
+                if (state.BusyStatus != null || (!force && now < state.Due)) return;
                 // Potentially expensive package validation runs on first sight
                 // and before a real save, not every timer tick/ribbon redraw.
                 state.Eligible = document.Eligible;
-                if (!state.Eligible)
+                if (!state.Eligible.Value)
                 {
                     state.Due = now + interval;
-                    state.Status = "此文档暂不支持自动保存，请手动保存";
+                    state.Status = UnsupportedStatus;
                     return;
+                }
+                if (host != null)
+                {
+                    state.BusyStatus = host.BusyStatus;
+                    if (state.BusyStatus != null) return;
                 }
                 // Repeat immediately before the native Save; no export/format
                 // conversion and never assign Office's Saved property ourselves.
@@ -156,6 +175,7 @@ namespace TwoDrive.Office
                 Session state;
                 if (sessions.TryGetValue(document.Key, out state))
                 {
+                    state.BusyStatus = null;
                     state.Failed = true;
                     state.Due = now + interval;
                     state.Status = "自动保存未完成；修改仍在 Office 中，请检查连接或手动保存";

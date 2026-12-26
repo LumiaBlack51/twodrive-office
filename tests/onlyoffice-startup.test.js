@@ -6,9 +6,9 @@ const vm = require("node:vm");
 const {AutoSave} = require("../onlyoffice/autosave.js");
 
 async function startup({source = "/mount/deck.pptx", inPlace = true, failure = null, beacon = null,
-    expireSession = false, reopenFailure = null, onSave = null} = {}) {
-    const controls = new Map(), calls = [], events = {}, timers = [];
-    let engine;
+    expireOnPoll = 0, reopenFailure = null, onSave = null, version = () => "A"} = {}) {
+    const controls = new Map(), calls = [], events = {}, timers = [], openings = [];
+    let engine, polls = 0;
     function control(id) {
         if (!controls.has(id)) controls.set(id, {
             value: id === "title" ? "Untitled" : "", checked: false, disabled: false,
@@ -35,25 +35,26 @@ async function startup({source = "/mount/deck.pptx", inPlace = true, failure = n
         async fetch(url, options) {
             const path = new URL(url).pathname;
             calls.push({path, method: options.method || "GET"});
+            if (path === "/sessions") openings.push(JSON.parse(options.body));
             if (onSave && (path.endsWith("/snapshot") || path.endsWith("/flush"))) {
                 const data = await onSave(path, options.body);
                 return {ok: !data.error, json: async () => data};
             }
-            if (expireSession && path === "/sessions/session-id" && !options.method) {
-                expireSession = false;
+            if (path === "/sessions/session-id" && !options.method && ++polls === expireOnPoll) {
                 return {ok: false, json: async () => ({error: "session_closed"})};
             }
             if (reopenFailure && path === "/sessions" && calls.filter(c => c.path === "/sessions").length > 1)
                 return {ok: false, json: async () => ({error: reopenFailure})};
             const data = path === "/settings" ? {copy_directory: "/mount/Copies"} :
                 failure && path === "/sessions" ? {error: failure} :
-                {session_id: "session-id", target: "/mount/deck.pptx", in_place: inPlace, extension: "pptx"};
+                {session_id: "session-id", target: "/mount/deck.pptx", in_place: inPlace, extension: "pptx",
+                    target_version: version()};
             return {ok: !(failure && path === "/sessions"), json: async () => data};
         }
     });
     plugin.init();
     await new Promise(setImmediate);
-    return {controls, calls, events, timers, engine, editor, parent: window.parent};
+    return {controls, calls, events, timers, engine, editor, parent: window.parent, openings};
 }
 
 const staged = {status: "saved_local", target: "/mount/deck.pptx", cloud_status: "pending_interval"};
@@ -174,16 +175,91 @@ test("TwoDrive startup enables an unchanged document without any snapshot writes
     assert.equal(state.calls.some(call => call.path.endsWith("/snapshot")), false);
 });
 
-test("an editor resumes a session after idle bridge exit through normal validation", async () => {
-    const state = await startup({expireSession: true});
+test("resuming a clean document checks the baseline and never exports on idle or close", async () => {
+    const state = await startup({expireOnPoll: 1});
+    let now = 0;
+    state.engine.now = () => now;
     await state.timers[1]();
-    assert.equal(state.calls.filter(call => call.path === "/sessions").length, 2);
+    assert.deepEqual(state.openings.map(data => data.resume_version), [undefined, "A"]);
     assert.equal(state.engine.enabled, true);
     assert.equal(state.controls.get("enabled").checked, true);
+    now = 1001;
+    await state.timers[0]();
+    state.events.beforeunload();
+    assert.equal(state.calls.at(-1).method, "DELETE");
+    assert.equal(state.calls.some(call => call.path.endsWith("/snapshot")), false);
+});
+
+test("a stale editor cannot send a later edit after the bridge changes or omits its version", async () => {
+    for (const changed of ["B", undefined]) {
+        let version = "A";
+        const state = await startup({expireOnPoll: 1, version: () => version});
+        version = changed;
+        await state.timers[1]();
+        assert.equal(state.engine.enabled, false);
+        assert.equal(state.calls.at(-1).method, "DELETE");
+        assert.match(state.controls.get("status").textContent, /重新加载/);
+        state.editor.isDocumentModified = () => true;
+        state.events.onParagraphText();
+        const enabled = state.controls.get("enabled");
+        enabled.checked = true;
+        enabled.dispatchEvent(new Event("change"));
+        await new Promise(setImmediate);
+        assert.equal(state.openings.at(-1).resume_version, "A");
+        assert.equal(state.engine.enabled, false);
+        await state.engine.tick(true);
+        state.events.beforeunload();
+        assert.equal(state.calls.some(call => call.path.endsWith("/snapshot")), false);
+    }
+    const legacy = await startup({expireOnPoll: 1, version: () => undefined});
+    await legacy.timers[1]();
+    assert.equal(legacy.engine.enabled, false);
+    assert.equal(legacy.openings.length, 1);
+});
+
+test("reconnect follows our own publication received by heartbeat or Save Now, then accepts new edits", async () => {
+    for (const immediate of [false, true]) {
+        let version = "A";
+        const state = await startup({expireOnPoll: immediate ? 1 : 2, version: () => version,
+            onSave: path => {
+                if (path.endsWith("/snapshot")) return {...staged, target_version: version};
+                version = "B";
+                return {...published, target_version: version};
+            }});
+        if (immediate) await state.controls.get("save-now").listeners.click();
+        else {
+            await state.engine.tick(true);
+            version = "B";
+            await state.timers[1]();
+        }
+        await state.timers[1]();
+        assert.equal(state.openings[1].resume_version, "B");
+        assert.equal(state.engine.enabled, true);
+        assert.equal(state.engine.dueAt, null);
+        state.editor.isDocumentModified = () => true;
+        state.events.onParagraphText();
+        state.engine.now = () => state.engine.dueAt;
+        await state.timers[0]();
+        assert.equal(state.calls.filter(call => call.path.endsWith("/snapshot")).length, 2);
+    }
+});
+
+test("Save Now still stages and flushes after the first request finds an expired session", async () => {
+    let attempts = 0;
+    const state = await startup({onSave: path => {
+        if (!attempts++) return {error: "session_closed"};
+        return path.endsWith("/snapshot") ? staged : published;
+    }});
+    await state.controls.get("save-now").listeners.click();
+    assert.equal(state.openings[1].resume_version, "A");
+    state.engine.now = () => state.engine.dueAt;
+    await state.timers[0]();
+    assert.equal(state.calls.at(-1).path, "/sessions/session-id/flush");
+    assert.match(state.controls.get("status").textContent, /已提交/);
 });
 
 test("retained recovery data blocks reopening an old editor model", async () => {
-    const state = await startup({expireSession: true, reopenFailure: "此目标有未完成的本地版本，请先处理待同步状态"});
+    const state = await startup({expireOnPoll: 1, reopenFailure: "此目标有未完成的本地版本，请先处理待同步状态"});
     await state.timers[1]();
     assert.equal(state.engine.enabled, false);
     assert.equal(state.controls.get("enabled").checked, false);

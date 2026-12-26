@@ -393,6 +393,28 @@ try:
             assert fixture.read_bytes() == original_bytes, 'Opening an unchanged document rewrote it'
         print('PASS background starts without a manual plugin launch; only TwoDrive files enable automatically', flush=True)
 
+        if options.race:
+            # Expire the idle session before the first edit. The next heartbeat
+            # should resume the same version without scheduling a stale export.
+            service = bridge.bridge
+            with service.lock:
+                old_key, = service.sessions
+                service.sessions[old_key].touched -= 3605
+                service.prune()
+                assert old_key not in service.sessions
+            for attempt in range(150):
+                time.sleep(0.1)
+                with service.lock:
+                    if service.sessions:
+                        resumed, = service.sessions.values()
+                        break
+            else:
+                raise AssertionError('Idle document did not reconnect to the bridge')
+            time.sleep(2)  # One-second debounce plus several scheduler ticks.
+            assert resumed.last_revision == 0 and not service.local_saves.pending()
+            assert fixture.read_bytes() == original_bytes
+            print('PASS idle reconnect leaves the clean model unstaged', flush=True)
+
         def open_panel():
             result = ev('Asc.plugin.event_onToolbarMenuClick("twodrive-panel")', plugin_context)
             assert not result.get('result', {}).get('exceptionDetails'), result

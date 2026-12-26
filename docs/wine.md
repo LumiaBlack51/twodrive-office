@@ -3,7 +3,7 @@
 This adapter runs a small native x64 COM DLL inside Word, Excel and PowerPoint.
 The existing Linux Python bridge validates paths and persists local revisions.
 It does not require .NET, VSTO, Microsoft Graph access or changes to TwoDrive.
-Download the [v0.3.5 Linux preview](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.5). For native Windows, see the [CFAPI add-in guide](https://github.com/LumiaBlack51/twodrive-office/blob/main/docs/msoffice.md).
+Download the [v0.3.6 Linux preview](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6). For native Windows, see the [CFAPI add-in guide](https://github.com/LumiaBlack51/twodrive-office/blob/main/docs/msoffice.md).
 
 Named DOCX/XLSX/PPTX files inside the configured TwoDrive mount enable on open.
 The Office STA timer checks documents once per second. Timer captures normally
@@ -18,7 +18,8 @@ SaveCopyAs into the private adapter directory. A worker reads the private export
 waits for the bridge to validate and fsync a complete local revision outside
 the mount. Only one transfer per document runs at a time. The ribbon reports
 local success after the reply. Office object-model export and native Save
-still execute on the host thread; file size and content can affect input latency. Clean documents aren't exported.
+still execute on the host thread. File size and content can affect input latency.
+Opening an unedited document in the mount does not trigger an export.
 
 The default interval is 180 seconds. Original-file publication validates the mount,
 source path and target fingerprint, then uses Office's own Save on its STA thread.
@@ -51,6 +52,10 @@ The TwoDrive ribbon offers per-document pause and Save now. Outside-root or
 unnamed documents stay off until explicitly enabled; they save a copy in the
 configured copy directory and retain the original's dirty flag. Choose that
 shared default with `twodrive-office configure --copy-directory ...`.
+In copy mode, Ctrl+S saves the original. The next capture refreshes the
+independent copy. Save now requests a fresh export even if the original is
+clean. Closing a document with a previously captured copy also checks the
+current content before flushing, including when a save notification was missed.
 
 Excel cannot reliably export/save while its BeforeClose callback is on the stack.
 Enabled close events are cancelled briefly and posted back to the same STA thread;

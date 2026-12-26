@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -38,6 +39,19 @@ def durable_replace(path: Path, content: bytes):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def read_manifest(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("暂存清单格式无效")
+    target, name = data.get("target"), data.get("blob")
+    if not isinstance(target, str) or "\0" in target or not Path(target).is_absolute():
+        raise ValueError("暂存清单目标路径无效")
+    target.encode("utf-8")  # JSON escapes can introduce lone surrogates.
+    if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.document", name):
+        raise ValueError("暂存清单正文文件名无效")
+    return data
 
 
 def read_verified_blob(path: Path) -> bytes:
@@ -115,11 +129,10 @@ class LocalRevision:
         # A directory fsync may fail after the manifest rename. Never publish
         # or acknowledge the previous body against a newer recovery entry.
         try:
-            data = json.loads(self.manifest.read_bytes())
-        except ValueError as exc:
+            data = read_manifest(self.manifest)
+        except (ValueError, RecursionError) as exc:
             raise SaveError("暂存清单无效，已保留恢复数据") from exc
-        if (not isinstance(data, dict) or data.get("blob") != self.blob.name
-                or data.get("target") != str(self.plan.target)):
+        if data["blob"] != self.blob.name or data["target"] != str(self.plan.target):
             raise SaveError("暂存清单与正文不符，已保留恢复数据")
         return read_verified_blob(self.blob)
 
@@ -225,7 +238,6 @@ class LocalSaveQueue:
         self.root = Path(root) if root else state_directory()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.records = []
-        self.unavailable = set()
         self.foreign = set()
         self.lock = threading.RLock()
         self.recover()
@@ -235,10 +247,9 @@ class LocalSaveQueue:
             if any(record.manifest == manifest for record in self.records):
                 continue
             record = None
-            self.unavailable.discard(manifest)
             self.foreign.discard(manifest)
             try:
-                data = json.loads(manifest.read_text())
+                data = read_manifest(manifest)
                 if data["mount_root"] != str(self.settings.mount_root):
                     self.foreign.add(manifest)
                     continue
@@ -247,22 +258,18 @@ class LocalSaveQueue:
                 record = LocalRevision(self.settings, plan, expected, self.root, self.clock)
                 # Until flock was acquired another editor could replace the
                 # manifest. Never publish or unlink a different revision.
-                if record.directory != manifest.parent or json.loads(manifest.read_text()) != data:
+                if record.directory != manifest.parent or read_manifest(manifest) != data:
                     raise ValueError("mismatched revision identity")
-                name = data["blob"]
-                if len(name) != 73 or not name.endswith(".document") or any(c not in "0123456789abcdef" for c in name[:64]):
-                    raise ValueError("invalid local revision")
-                record.blob = record.directory / name
+                record.blob = record.directory / data["blob"]
                 record.verify_blob()
                 # An editor may already have loaded the old mount contents.
                 # Do not publish a crash-recovered revision behind that model.
                 # Recovery is permitted only after all editors have exited.
                 record.retire(require_recovery=True)
                 self.records.append(record)
-            except (KeyError, TypeError, ValueError, OSError, SaveError):
+            except (KeyError, TypeError, ValueError, OSError, RecursionError, SaveError):
                 if record:
                     record.release()
-                self.unavailable.add(manifest)
                 # Preserve unrecognized/damaged data for explicit recovery.
 
     def open(self, plan, expected):
@@ -323,9 +330,8 @@ class LocalSaveQueue:
                        for record in self.records)
 
     def pending(self):
-        with self.lock:
-            return any(record.blob for record in self.records) or any(
-                path.exists() for path in self.unavailable | self.foreign)
+        # A failed directory sync can leave a new manifest without a live blob.
+        return any(self.recovery_counts())
 
     def recovery_counts(self):
         """Count manifests once, including revisions we cannot open here."""

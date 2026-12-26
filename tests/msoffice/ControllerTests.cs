@@ -3,8 +3,26 @@ using System.Collections.Generic;
 using System.IO;
 using TwoDrive.Office;
 
-class ControllerTests
+public class ControllerTests
 {
+    // Public so the real dynamic OfficeDocument adapter can resolve its members.
+    public sealed class Workbook
+    {
+        public string FullName, Path;
+        public bool Saved = true, Ready;
+        public object DisplayAlerts = true;
+        public bool ReadOnly, HasVBProject, Enabled, HasPassword, MultiUserEditing;
+        public int Count, CalculationState, Saves, FormatChecks;
+        public Workbook Permission { get { return this; } }
+        public Workbook Signatures { get { return this; } }
+        public int FileFormat { get { FormatChecks++; return 51; } }
+        public void Save()
+        {
+            Saves++;
+            File.WriteAllText(FullName, "new workbook");
+            Saved = true;
+        }
+    }
     sealed class Guard : IRootGuard
     {
         public bool Available = true;
@@ -31,6 +49,41 @@ class ControllerTests
         }
     }
     static void Check(bool value, string name) { if (!value) throw new Exception(name); }
+    static void CheckExcelBusy(string root, DateTime now)
+    {
+        var file = new Workbook { Path = root, FullName = Path.Combine(root, "busy.xlsx") };
+        File.WriteAllText(file.FullName, "original");
+        var controller = new SaveController(new Guard(), 30);
+        var document = new OfficeDocument(file, file, "Excel");
+        controller.Tick(document, now, false);
+        Check(controller.IsEnabled(document) && !controller.IsPaused(document)
+            && controller.StatusFor(document).Contains("等待 Excel"), "initial busy Excel should show enabled and waiting");
+        file.Ready = true;
+        for (int i = 1; i <= 60; i++) controller.Tick(document, now.AddSeconds(i), false);
+        Check(controller.IsEnabled(document) && controller.StatusFor(document).Contains("已开启")
+            && !controller.StatusFor(document).Contains("等待") && file.FormatChecks == 1,
+            "readiness must refresh while clean without rescanning eligibility");
+        file.Saved = false;
+        for (int i = 61; i < 90; i++) controller.Tick(document, now.AddSeconds(i), false);
+        Check(controller.IsEnabled(document) && file.Saves == 0, "enabled before first scheduled save");
+        controller.Tick(document, now.AddSeconds(90), false);
+        Check(file.Saves == 1 && file.Saved && (bool)file.DisplayAlerts && file.FormatChecks == 2,
+              "ready Excel saves on schedule with revalidation");
+
+        file.Saved = false;
+        file.CalculationState = 1;
+        for (int i = 91; i <= 160; i++) controller.Tick(document, now.AddSeconds(i), i == 100);
+        Check(file.Saves == 1 && !file.Saved && file.FormatChecks == 2 && controller.IsEnabled(document)
+            && controller.StatusFor(document).Contains("等待 Excel"), "busy host blocks forced and scheduled saves");
+        controller.Pause(document, true);
+        file.CalculationState = 0;
+        controller.Tick(document, now.AddSeconds(161), true);
+        Check(file.Saves == 1 && controller.IsPaused(document) && !controller.IsEnabled(document)
+            && controller.StatusFor(document).Contains("暂停"), "readiness must not override pause");
+        controller.Pause(document, false);
+        controller.Tick(document, now.AddSeconds(162), false);
+        Check(file.Saves == 2 && file.Saved && controller.IsEnabled(document), "explicit resume after busy");
+    }
     static void CheckIdleConflict(string root, DateTime now, bool force)
     {
         string path = Path.Combine(root, "idle.xlsx");
@@ -74,6 +127,7 @@ class ControllerTests
             var document = new Document { Key="one", FullName=path, Saved=true, Eligible=true };
             var scheduler = new SaveController(guard, 30);
             var now = new DateTime(2026,11,7,0,0,0,DateTimeKind.Utc);
+            CheckExcelBusy(root, now);
             CheckIdleConflict(root, now, false);
             CheckIdleConflict(root, now, true);
             scheduler.Tick(document, now, false);
