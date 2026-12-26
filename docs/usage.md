@@ -22,7 +22,9 @@
 
 **ONLYOFFICE Desktop Editors**　打开 **TwoDrive → 自动保存**。关闭面板后，后台仍会保存。收到持久化确认且当前内容仍与快照一致时，支持的 Desktop SDK 会更新原位文档的保存点并清除星号。保存期间又有编辑、写入失败或 SDK 无法识别时，星号会保留。副本模式保留原文档的保存状态。文字与光标事件会触发检查，其他修改由最长约十秒的周期检查补齐。
 
-**Microsoft Office on Wine / Soda**　在 TwoDrive 功能区查看每份文档的本地状态。原位模式下，本地恢复版本写好后仍可能看到星号，Office 将文件保存到挂载目录后才清除。长文稿导出和 Office 忙碌都会影响保存时机。[Wine 保存行为与兼容性](wine.md)
+空闲后重新连接桥接时，插件会核对上次确认的文件版本。若磁盘版本不同或无法确认，自动保存会暂停。即使只是上次提交的回执丢失，也请先将未保存的编辑另存到新文件，比较磁盘版本后再重新打开。
+
+**Microsoft Office on Wine / Soda**　在 TwoDrive 功能区查看每份文档的本地状态。原位模式下，本地恢复版本写好后仍可能看到星号，Office 将文件保存到挂载目录后才清除。副本模式下，Ctrl+S 保存原件。点 **立即保存** 会重新获取当前内容并提交到副本。长文稿导出和 Office 忙碌都会影响保存时机。[Wine 保存行为与兼容性](wine.md)
 
 ## 调整目录与提交间隔
 
@@ -39,7 +41,7 @@ python3 -m twodrive_office.cli configure --sync-interval 180
 
 ## 恢复待同步版本
 
-1. **查看已有修订。** 在源码目录运行 `python3 -m twodrive_office.cli pending`，只读列出目标和本地内容路径。完整修订默认位于 `~/.local/state/twodrive-office/pending`，遵循 `XDG_STATE_HOME`。清理缓存时请保留这个目录。
+1. **查看已有修订。** 在源码目录运行 `python3 -m twodrive_office.cli pending`，只读列出目标和本地内容路径。若某份清单损坏，命令会将相应目录和原因写到标准错误，继续列出其他记录，最后返回退出码 1。请保留报错目录中的所有文件。完整修订默认位于 `~/.local/state/twodrive-office/pending`，遵循 `XDG_STATE_HOME`。清理缓存时请保留这个目录。
 2. **确认挂载并正常关闭办公软件。** 运行 `python3 -m twodrive_office.cli status` 检查挂载。存在崩溃遗留修订时，对应目标会拒绝开启新会话，以免旧内容覆盖恢复结果。
 3. **重试提交。** 运行 `python3 -m twodrive_office.cli recover`，命令会分别列出已提交、因挂载根不同而跳过、其他未完成的数量。还有跳过或未完成的修订时，命令返回非零退出码。用 `pending` 查看剩余项目。切换过挂载目录时，先确认原挂载位置和账号，再用原配置恢复。正文校验失败时，请保留清单和正文，不要用它覆盖现有文件。若目标已被其他程序修改，保留队列中的原件，将完整的 `.document` 复制到挂载目录外，以对应扩展名另存并比较，再决定保留哪一版。
 

@@ -181,11 +181,34 @@ def prepare_target(settings: Settings, plan: SavePlan):
     plan.target.parent.mkdir(parents=True, exist_ok=True)
 
 
-def fingerprint(path: Path):
-    if not path.exists():
-        return None
-    stat = path.stat()
+def stat_fingerprint(stat):
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def fingerprint(path: Path):
+    try:
+        return stat_fingerprint(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def verified_publication(path, written, content):
+    # TwoDrive may report a zero length between rename and the writer's close.
+    # Match the writer's identity, then check the closed file's bytes as even
+    # a same-inode edit can share a coarse filesystem timestamp.
+    conflict = "保存后目标文件发生变化，已保留本地待同步版本"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as saved:
+        current = os.fstat(saved.fileno())
+        if not os.path.samestat(written, current) or current.st_size != len(content):
+            raise SaveError(conflict)
+        chunk_size = 256 * 1024
+        for offset in range(0, len(content), chunk_size):
+            if saved.read(chunk_size) != content[offset:offset + chunk_size]:
+                raise SaveError(conflict)
+        verified = stat_fingerprint(current)
+        if stat_fingerprint(path.lstat()) != verified:
+            raise SaveError(conflict)
+        return verified
 
 
 def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected):
@@ -205,8 +228,9 @@ def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected):
                 raise SaveError("保存时检测到目标冲突，原文件已保留")
             # FUSE queues completed uploads on close. Keep the temporary
             # handle open through rename so only the final name is queued.
+            written = os.fstat(stream.fileno())
             os.replace(temporary, plan.target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return fingerprint(plan.target)
+    return verified_publication(plan.target, written, content)

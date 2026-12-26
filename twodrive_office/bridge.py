@@ -10,11 +10,13 @@ import subprocess
 import threading
 import time
 import zipfile
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 
 from .policy import Settings, SaveError, SavePlan, atomic_write, check_source, fingerprint, normalized, plan_save, prepare_target
 from .lifecycle import Activity, BridgePublisher
@@ -66,6 +68,26 @@ def validate_document(content: bytes, extension: str):
     validate_package(io.BytesIO(content), extension)
 
 
+def validate_main_xml(archive, name):
+    # Parse through EOF without building a tree for large Writer documents.
+    # A duplicate part could make the editor read different bytes than we did.
+    if archive.namelist().count(name) != 1:
+        raise SaveError("导出文档的主 XML 部件缺失或重复")
+
+    def reject_doctype(*args):
+        raise SaveError("导出文档的主 XML 包含不支持的文档类型声明")
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.StartDoctypeDeclHandler = reject_doctype
+    with archive.open(name) as part:
+        try:
+            while block := part.read(256 * 1024):
+                parser.Parse(block, False)
+            parser.Parse(b"", True)
+        except (expat.ExpatError, LookupError, ValueError) as exc:
+            raise SaveError("导出文档的主 XML 无效或不完整，已停止保存") from exc
+
+
 def validate_package(source, extension):
     try:
         with zipfile.ZipFile(source) as archive:
@@ -73,8 +95,9 @@ def validate_package(source, extension):
             main = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml",
                     "pptx": "ppt/presentation.xml"}.get(extension)
             if main:
-                if main not in names or "[Content_Types].xml" not in names:
+                if "[Content_Types].xml" not in names:
                     raise SaveError("导出格式不符合保存目标")
+                validate_main_xml(archive, main)
                 for name in names:
                     if not name.endswith(".rels"):
                         continue
@@ -94,9 +117,9 @@ def validate_package(source, extension):
                     raise SaveError("ODF 文件类型无效")
                 if archive.read("mimetype").decode() != "application/vnd.oasis.opendocument." + types[extension]:
                     raise SaveError("ODF 导出格式不匹配")
-                if "content.xml" not in names:
-                    raise SaveError("ODF 文档缺少内容")
-    except (zipfile.BadZipFile, KeyError, UnicodeError, ET.ParseError) as exc:
+                validate_main_xml(archive, "content.xml")
+    except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, UnicodeError, ET.ParseError, RuntimeError) as exc:
+        # ZipFile.open raises RuntimeError for encrypted or unsupported parts.
         raise SaveError("编辑器没有返回完整的办公文档") from exc
 
 
@@ -126,6 +149,12 @@ class Session:
             yield
 
 
+def target_version(plan: SavePlan, expected):
+    """Keep nanosecond timestamps and inode numbers out of JS floating point."""
+    identity = json.dumps([str(plan.target), plan.in_place, expected], separators=(",", ":"))
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 class Bridge:
     def __init__(self, settings: Settings, *, state_root=None, clock=time.monotonic):
         settings.validate()
@@ -150,12 +179,16 @@ class Bridge:
                 raise SaveError("打开的自动保存会话过多")
             key = secrets.token_urlsafe(24)
             expected = fingerprint(plan.target)
+            version = target_version(plan, expected)
+            if (plan.in_place and expected is None) or (
+                    "resume_version" in data and data["resume_version"] != version):
+                raise SaveError("保存目标已变化，自动保存已停止，请重新加载文档或另存副本")
             local = self.local_saves.open(plan, expected)
             native_publish = data.get("native_publish") is True and plan.in_place
             local.auto_publish = not native_publish
             self.sessions[key] = Session(plan, expected, normalized(data["source_path"]) if data.get("source_path") else None,
                                          local=local, native_publish=native_publish)
-        return {"session_id": key, "target": str(plan.target), "in_place": plan.in_place,
+        return {"session_id": key, "target": str(plan.target), "in_place": plan.in_place, "target_version": version,
                 "extension": plan.extension, "sync_interval_seconds": self.settings.sync_interval_seconds}
 
     def prune(self):
@@ -203,7 +236,10 @@ class Bridge:
 
     def saved_result(self, session):
         with session.local.lock:
+            # Only our own successful publication may advance the baseline.
+            # A heartbeat must never adopt an external replacement by stat'ing it.
             return {"status": "saved_local", "target": str(session.plan.target),
+                    "target_version": target_version(session.plan, session.local.expected),
                     "local_path": str(session.local.blob) if session.local.blob else str(session.plan.target),
                     "sync_error": session.local.error,
                     "cloud_status": "pending_interval" if session.local.blob else "managed_by_twodrive"}

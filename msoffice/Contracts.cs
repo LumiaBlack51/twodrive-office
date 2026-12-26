@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 [assembly: ComVisible(false)]
 [assembly: System.Reflection.AssemblyVersion("0.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.4.0.1")]
+[assembly: System.Reflection.AssemblyFileVersion("0.4.0.2")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("TwoDrive.Office.HostSmoke")]
 
 namespace TwoDrive.Office
@@ -37,6 +37,12 @@ namespace TwoDrive.Office
         bool Saved { get; }
         bool Eligible { get; }
         void Save();
+    }
+
+    // Readiness is transient and can be checked without reopening a package.
+    public interface IHostReadiness
+    {
+        string BusyStatus { get; }
     }
 
     public interface IRootGuard

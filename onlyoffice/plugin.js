@@ -2,7 +2,7 @@
     "use strict";
     const plugin = window.Asc.plugin;
     const $ = id => document.getElementById(id);
-    let session = null, engine = null, polling = null, ticking = null;
+    let session = null, expiredSession = null, engine = null, polling = null, ticking = null;
     let connecting = false, bridgeConnecting = false;
     let controlPanel = null, autoAttempted = false, disposed = false;
     let snapshotRevision = 0, locallySaved = false;
@@ -65,15 +65,16 @@
             // through the normal safety checks; pending revisions block this
             // rather than letting an old model overwrite recovery data.
             if (data.error === "session_closed" && session && path.startsWith("/sessions/" + session.session_id)) {
-                const old = session;
+                const old = expiredSession = session;
+                const pendingFlush = engine.pendingFlush;
                 engine.stop();
                 session = null;
                 lockInputs(false);
                 $("enabled").checked = false;
                 if (!disposed && sourcePath(window.parent.AscDesktopEditor) === old.source_path) {
                     $("enabled").checked = true;
-                    await toggle();
-                }
+                    await toggle(old.in_place, pendingFlush);
+                } else if (!disposed) report("文档已另存为新文件，请重新开启自动保存");
             }
             throw new Error(data.error || "本地服务连接失败");
         }
@@ -141,6 +142,7 @@
         const snapshot = snapshots.get(bytes);
         if (!snapshot || snapshot.session !== session || !result || result.status !== "saved_local" || result.target !== session.target)
             throw new Error("未收到此版本的写入确认，修改仍待保存");
+        session.target_version = result.target_version;
         const pending = result.cloud_status === "pending_interval";
         locallySaved = true;
         $("target").textContent = "TwoDrive 目标：" + session.target + (pending ? "\n本地待同步版本：" + result.local_path : "");
@@ -174,7 +176,7 @@
             } catch (_) { if (!session) report("自动保存：关；桥接未响应，已有本地版本继续保留"); }
         }
     }
-    async function toggle(automatic = false) {
+    async function toggle(automatic = false, pendingFlush = null) {
         if (connecting) return;
         if (!$("enabled").checked) return disable();
         connecting = true;
@@ -192,24 +194,33 @@
                 if (["docx", "xlsx", "pptx", "odt", "ods", "odp"].includes(extension)) $("format").value = extension;
             }
             if (source && !$("confirm-source").checked) throw new Error("请先确认原文件就是当前打开的文档");
+            // A failed reconnect must not turn a manual retry into a fresh
+            // baseline for the same stale editor model. Save As is a new source.
+            const resume = expiredSession && source === expiredSession.source_path ? expiredSession : null;
+            const conflict = "无法确认保存目标的版本，自动保存已停止，请重新加载文档或另存副本";
+            if (resume && !resume.target_version) throw new Error(conflict);
             const opened = await jsonPost("/sessions", {
                 source_path: source || null, title: $("title").value, document_id: documentId,
                 extension: $("format").value, copy_directory: $("copy-directory").value.trim() || null,
-                confirm_source: $("confirm-source").checked
+                confirm_source: $("confirm-source").checked, resume_version: resume ? resume.target_version : undefined
             });
-            if (disposed || (automatic && !opened.in_place)) {
+            // An older bridge may ignore resume_version. Never send it a snapshot.
+            const mismatch = resume && (opened.target_version !== resume.target_version ||
+                opened.target !== resume.target || opened.in_place !== resume.in_place);
+            if (disposed || mismatch || (automatic && !opened.in_place)) {
                 await request("/sessions/" + opened.session_id, {method: "DELETE", keepalive: true});
                 $("enabled").checked = false;
-                if (!disposed) report("文档在 TwoDrive 外：自动保存未开启，可在面板手动保存副本");
+                if (!disposed) report(mismatch ? conflict : "文档在 TwoDrive 外：自动保存未开启，可在面板手动保存副本");
                 return;
             }
+            expiredSession = null;
             session = opened;
             locallySaved = false;
             session.source_path = source;
             $("target").textContent = (session.in_place ? "原位保存：" : "保存副本：") + session.target;
             lockInputs(true);
-            const dirty = !automatic || documentModified();
-            engine.start(dirty);
+            const dirty = !!pendingFlush || !automatic || documentModified();
+            engine.start(dirty, pendingFlush);
             report(dirty ? "自动保存：开，待保存" : "自动保存：开（TwoDrive 内文档），等待修改");
         } catch (error) {
             $("enabled").checked = false;
@@ -277,6 +288,7 @@
             if (disposed || session !== current) return;
             if (result.sync_error || result.status !== "saved_local" || result.target !== current.target || result.cloud_status !== "managed_by_twodrive")
                 throw new Error(result.sync_error || "未收到当前文档的提交确认");
+            current.target_version = result.target_version;
             $("target").textContent = "TwoDrive 目标：" + current.target;
             return "已提交 TwoDrive，等待云端同步" + (current.in_place ? "" : "；原文档的保存状态未改变");
         }));
@@ -310,9 +322,11 @@
             changed();
             if (!session || engine.dueAt !== null) return;
             const current = session;
+            const version = current.target_version;
             try {
                 const result = await request("/sessions/" + current.session_id);
-                if (session !== current || engine.busy || engine.dueAt !== null) return;
+                if (session !== current || engine.busy || engine.dueAt !== null || current.target_version !== version) return;
+                if (result.target === current.target) current.target_version = result.target_version;
                 if (result.sync_error) report("本地版本已保留；提交 TwoDrive 失败：" + result.sync_error);
                 else if (locallySaved && result.cloud_status === "managed_by_twodrive") {
                     $("target").textContent = "TwoDrive 目标：" + current.target;

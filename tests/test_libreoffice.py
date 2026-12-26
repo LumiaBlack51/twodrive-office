@@ -2,7 +2,9 @@
 import gc
 import importlib.util
 import io
+import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -276,6 +278,45 @@ class LibreOfficeEvents(unittest.TestCase):
         self.assertEqual(self.original.read_bytes(), undo)
         self.assertFalse(self.manager.local_saves.pending())
 
+    def test_undo_after_manifest_directory_sync_failure_survives_recovery(self):
+        queue, record = self.manager.local_saves, self.state.local
+        self.edit(workbook(2))
+        self.tick()
+        record.publish(force=True)
+        self.assertIsNone(record.blob)
+        self.assertEqual(self.original.read_bytes(), workbook(2))
+
+        fsync = os.fsync
+        def fail_after_rename(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and record.manifest.exists():
+                raise OSError("directory sync failed")
+            fsync(fd)
+
+        self.edit(workbook(3))
+        with patch("os.fsync", fail_after_rename):
+            self.tick()
+        self.assertTrue(self.doc.modified)
+        self.assertIn("保存失败", self.state.status)
+        failed = record.directory / json.loads(record.manifest.read_text())["blob"]
+        self.assertEqual(failed.read_bytes(), workbook(3))
+        self.assertTrue(queue.pending())
+
+        self.edit(workbook(2))
+        self.tick()
+        self.assertFalse(self.doc.modified)
+        self.assertIn("待同步", self.state.status)
+        self.assertTrue(queue.pending())
+        self.assertEqual(record.verify_blob(), workbook(2))
+        self.event("OnPrepareUnload")
+        self.state.disposing(None)
+        queue.shutdown()
+        restarted = LocalSaveQueue(queue.settings, queue.root, lambda: self.now)
+        self.addCleanup(restarted.shutdown)
+        restarted.allow_recovery()
+        restarted.tick()
+        self.assertEqual(self.original.read_bytes(), workbook(2))
+        self.assertFalse(restarted.pending())
+
     def test_save_as_does_not_acknowledge_old_target_or_redirect_its_writer(self):
         self.edit(workbook(2))
         self.tick()
@@ -374,6 +415,18 @@ class LibreOfficeEvents(unittest.TestCase):
         self.assertIn("保存失败", self.state.status)
         self.assertTrue(self.doc.modified)
         self.assertEqual(self.original.read_bytes(), workbook(2))
+
+    def test_same_content_does_not_acknowledge_unexpected_manifest(self):
+        self.edit(workbook(2))
+        self.tick()
+        self.state.local.publish(force=True)
+        self.state.local.manifest.write_bytes(b"{}")
+        self.edit(workbook(2))
+        self.tick()
+        self.assertTrue(self.doc.modified)
+        self.assertIn("暂存清单", self.state.status)
+        self.assertEqual(self.state.local.manifest.read_bytes(), b"{}")
+        self.assertTrue(self.manager.local_saves.pending())
 
     def test_same_content_does_not_acknowledge_damaged_pending_file(self):
         self.edit(workbook(2))

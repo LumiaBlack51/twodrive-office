@@ -1,5 +1,6 @@
 import argparse
 import math
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,10 +26,19 @@ def main():
         settings = Settings.load(args.config)
         if args.command == "pending":
             import json
-            from .local_save import state_directory
+            from .local_save import read_manifest, state_directory
+            failed = False
             for manifest in state_directory().glob("*/pending.json"):
-                data = json.loads(manifest.read_text())
-                print(json.dumps({"target": data["target"], "local_path": str(manifest.parent / data["blob"])}, ensure_ascii=False))
+                try:
+                    data = read_manifest(manifest)
+                except (ValueError, OSError, RecursionError) as exc:
+                    failed = True
+                    print(f"无法读取暂存清单，已保留目录 {manifest.parent}（{exc}）", file=sys.stderr)
+                    continue
+                print(json.dumps({"target": data["target"], "local_path": str(manifest.parent / data["blob"])},
+                                 ensure_ascii=False))
+            if failed:
+                parser.exit(1)
             return
         if args.command == "recover":
             from .lifecycle import OfficePresence, ALL_EDITORS

@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -17,7 +18,7 @@ from test_core import docx
 from twodrive_office import cli
 from twodrive_office.bridge import Bridge
 from twodrive_office.local_save import LocalSaveQueue
-from twodrive_office.policy import SaveError, Settings, atomic_write
+from twodrive_office.policy import SaveError, Settings, atomic_write, fingerprint
 from twodrive_office.wine import complete_native_digest, prepare_native
 
 
@@ -68,6 +69,73 @@ class SaveConsistencyTests(unittest.TestCase):
         queue.allow_recovery()
         queue.tick()
         return queue
+
+    def test_replace_during_publication_keeps_external_edit_and_pending_body(self):
+        key = self.open()
+        record = self.bridge.sessions[key].local
+        baseline = record.expected
+        self.bridge.save(key, docx("A"), revision=1, defer=True)
+        manifest = record.manifest.read_bytes()
+        external = self.target.with_name("external.docx")
+        external.write_bytes(docx("B"))
+        real_replace = os.replace
+
+        def interleave(source, target):
+            real_replace(source, target)
+            self.assertEqual(self.target.read_bytes(), docx("A"))
+            real_replace(external, target)
+
+        with patch("os.replace", side_effect=interleave), self.assertRaises(SaveError):
+            self.bridge.flush(key)
+        self.assertEqual(record.expected, baseline)
+        self.assertEqual(record.manifest.read_bytes(), manifest)
+        self.assertEqual(record.blob.read_bytes(), docx("A"))
+        self.assertTrue(record.error)
+        self.assert_rejects_follow_up_writes(key)
+        self.assertTrue(self.recover().pending())
+        self.assertEqual(self.target.read_bytes(), docx("B"))
+
+    def test_replace_after_publication_blocks_duplicate_and_new_edits(self):
+        key = self.open()
+        self.bridge.save(key, docx("A"), revision=1, defer=True)
+        self.bridge.flush(key)
+        self.assertFalse(self.bridge.local_saves.pending())
+        self.assertEqual(self.bridge.sessions[key].local.expected, fingerprint(self.target))
+        external = self.target.with_name("external.docx")
+        external.write_bytes(docx("B"))
+        os.replace(external, self.target)
+        self.assert_rejects_follow_up_writes(key)
+
+    def assert_rejects_follow_up_writes(self, key):
+        for edit in ("A", "C"):
+            with self.assertRaises(SaveError):
+                self.bridge.save(key, docx(edit), revision=2, defer=True)
+            self.assertEqual(self.bridge.sessions[key].last_revision, 1)
+            self.assertEqual(self.target.read_bytes(), docx("B"))
+
+    def test_incomplete_main_xml_preserves_revision_and_pending_document(self):
+        key = self.open()
+        session = self.bridge.sessions[key]
+        self.bridge.save(key, docx("A"), revision=1, defer=True)
+        record = session.local
+        manifest = record.manifest.read_bytes()
+        baseline = fingerprint(self.target)
+        for main in (None, b"", b"<document>truncated", b"<document/>trailing"):
+            with self.subTest(main=main):
+                package = io.BytesIO()
+                with zipfile.ZipFile(package, "w") as archive:
+                    archive.writestr("[Content_Types].xml", "<Types/>")
+                    if main is not None:
+                        archive.writestr("word/document.xml", main)
+                with self.assertRaises(SaveError):
+                    self.bridge.save(key, package.getvalue(), revision=2, defer=True)
+                self.assertEqual(session.last_revision, 1)
+                self.assertEqual(fingerprint(self.target), baseline)
+                self.assertEqual(self.target.read_bytes(), docx("original"))
+                self.assertEqual(record.manifest.read_bytes(), manifest)
+                self.assertEqual(record.blob.read_bytes(), docx("A"))
+        self.bridge.flush(key)
+        self.assertEqual(self.target.read_bytes(), docx("A"))
 
     def test_undo_after_failed_publication_replaces_pending_edit(self):
         key = self.open()
