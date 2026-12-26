@@ -213,8 +213,8 @@ def complete_native_digest(bridge, key, digest, token, *, replay=True):
             validate_package(saved, session.plan.extension)
         if fingerprint(session.plan.target) != before:
             raise SaveError('原生保存确认期间目标改变，本地版本已保留')
+        session.snapshot_digest = session.content_digest = None
         session.local.native_saved(before)
         session.native_receipt = (token, digest, session.last_revision, before)
         session.native_token = ''
-        session.content_digest = None
         return bridge.saved_result(session)

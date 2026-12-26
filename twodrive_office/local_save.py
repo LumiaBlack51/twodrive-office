@@ -47,6 +47,39 @@ def read_verified_blob(path: Path) -> bytes:
     return content
 
 
+class BlobCleanup:
+    """Retry only known obsolete bodies, never scan for unregistered recovery data."""
+    def __init__(self, clock):
+        self.clock = clock
+        self.paths = set()
+        self.retry_at = float("inf")
+
+    def keep(self, blob):
+        # Undo can reuse a content-addressed path before cleanup succeeds.
+        self.paths.discard(blob)
+        if not self.paths:
+            self.retry_at = float("inf")
+
+    def discard(self, blob):
+        try:
+            blob.unlink(missing_ok=True)
+        except OSError:
+            if not self.paths:
+                self.retry_at = self.clock() + 2
+            self.paths.add(blob)
+
+    def retry(self, *, force=False):
+        if not self.paths or (not force and self.clock() < self.retry_at):
+            return
+        for blob in self.paths.copy():
+            try:
+                blob.unlink(missing_ok=True)
+            except OSError:
+                continue
+            self.paths.remove(blob)
+        self.retry_at = self.clock() + 60 if self.paths else float("inf")
+
+
 class LocalRevision:
     def __init__(self, settings, plan, expected, root, clock=time.monotonic):
         self.settings, self.plan, self.expected = settings, plan, expected
@@ -62,6 +95,8 @@ class LocalRevision:
             raise SaveError("另一编辑器正在保存此目标") from exc
         self.manifest = self.directory / "pending.json"
         self.blob = None
+        self.cleanup_only = False
+        self.cleanup = BlobCleanup(clock)
         self.closed = False
         self.error = ""
         self.due_at = clock() + settings.sync_interval_seconds
@@ -77,7 +112,27 @@ class LocalRevision:
             raise SaveError("目标文件被其他程序修改；本地待同步版本已保留")
 
     def verify_blob(self):
+        # A directory fsync may fail after the manifest rename. Never publish
+        # or acknowledge the previous body against a newer recovery entry.
+        try:
+            data = json.loads(self.manifest.read_bytes())
+        except ValueError as exc:
+            raise SaveError("暂存清单无效，已保留恢复数据") from exc
+        if (not isinstance(data, dict) or data.get("blob") != self.blob.name
+                or data.get("target") != str(self.plan.target)):
+            raise SaveError("暂存清单与正文不符，已保留恢复数据")
         return read_verified_blob(self.blob)
+
+    def _finish(self):
+        # Retire the recovery entry first. A leftover body must never make
+        # the scheduler repeat a successful write or undo an explicit Save.
+        self.manifest.unlink(missing_ok=True)
+        old, self.blob = self.blob, None
+        self.cleanup_only = False
+        self.error, self.failures, self.retry_at = "", 0, 0
+        self.due_at = self.clock() + self.settings.sync_interval_seconds
+        if old:
+            self.cleanup.discard(old)
 
     def stage(self, content):
         with self.lock:
@@ -86,6 +141,7 @@ class LocalRevision:
             self.validate()
             old = self.blob
             blob = self.directory / (hashlib.sha256(content).hexdigest() + ".document")
+            self.cleanup.keep(blob)
             if blob.exists():
                 read_verified_blob(blob)
             else:
@@ -95,13 +151,16 @@ class LocalRevision:
                     "blob": blob.name, "mount_root": str(self.settings.mount_root)}
             durable_replace(self.manifest, json.dumps(data, ensure_ascii=False).encode())
             self.blob = blob
+            self.cleanup_only = False
             if old is None:
                 self.due_at = self.clock() + self.settings.sync_interval_seconds
             if old and old != blob:
-                old.unlink(missing_ok=True)
+                self.cleanup.discard(old)
 
     def publish(self, force=False):
         with self.lock:
+            if not self.guard.closed:
+                self.cleanup.retry()
             if not self.blob:
                 return
             if not force and not self.auto_publish:
@@ -116,17 +175,14 @@ class LocalRevision:
                     raise SaveError("自动保存会话已结束，请重新开启")
                 self.validate()
                 content = self.verify_blob()
-                if self.writer:
-                    self.expected = self.writer()
-                else:
-                    self.expected = atomic_write(self.settings, self.plan, content, self.expected)
-                # Removing the manifest first makes an interruption harmless:
-                # no acknowledged local revision is discarded before publication.
-                self.manifest.unlink()
-                self.blob.unlink(missing_ok=True)
-                self.blob = None
-                self.error, self.failures, self.retry_at = "", 0, 0
-                self.due_at = self.clock() + self.settings.sync_interval_seconds
+                if not self.cleanup_only:
+                    if self.writer:
+                        self.expected = self.writer()
+                    else:
+                        self.expected = atomic_write(self.settings, self.plan, content, self.expected)
+                    # If retiring pending.json fails, retry just that step.
+                    self.cleanup_only = True
+                self._finish()
             except (SaveError, OSError) as exc:
                 self.error = str(exc)
                 self.failures += 1
@@ -145,7 +201,9 @@ class LocalRevision:
     def release(self):
         with self.lock:
             self.closed = True
-            self.guard.close()
+            if not self.guard.closed:
+                self.cleanup.retry(force=True)
+                self.guard.close()
 
     def __del__(self):
         if hasattr(self, "guard"):
@@ -156,13 +214,9 @@ class LocalRevision:
         with self.lock:
             if self.closed:
                 raise SaveError("自动保存会话已结束，请重新开启")
-            self.manifest.unlink(missing_ok=True)
-            if self.blob:
-                self.blob.unlink(missing_ok=True)
-            self.blob = None
             self.expected = verified if verified is not None else fingerprint(self.plan.target)
-            self.due_at = self.clock() + self.settings.sync_interval_seconds
-            self.error, self.failures, self.retry_at = "", 0, 0
+            self.cleanup_only = self.blob is not None
+            self._finish()
 
 
 class LocalSaveQueue:
@@ -264,8 +318,9 @@ class LocalSaveQueue:
         """Timer hint only. publish() checks eligibility again under the record lock."""
         with self.lock:
             now = self.clock()
-            return any(record.blob and record.auto_publish
-                       and now >= max(record.due_at, record.retry_at) for record in self.records)
+            return any(now >= record.cleanup.retry_at or
+                       (record.blob and record.auto_publish and now >= max(record.due_at, record.retry_at))
+                       for record in self.records)
 
     def pending(self):
         with self.lock:

@@ -23,10 +23,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .bridge import MAX_CONTENT, validate_document
-from .local_save import LocalSaveQueue, durable_replace, read_verified_blob, state_directory
+from .local_save import BlobCleanup, LocalSaveQueue, durable_replace, read_verified_blob, state_directory
 from .policy import Settings, SaveError, SavePlan, check_source, fingerprint, normalized, plan_save, within
 
-VERSION = "0.2.0-preview.4"
+VERSION = "0.2.0-preview.5"
 APPS = {"wordcraft": {"docx", "odt"}, "gridcraft": {"xlsx", "ods"}, "deckcraft": {"pptx", "odp"}}
 MAX_LINE = 2 * 1024 * 1024
 MAX_DOCUMENTS = 100
@@ -95,6 +95,10 @@ class CopySession:
     closed: bool = False
     final_capture: bool = False
     force: bool = False
+    finishing: bool = False
+
+    def __post_init__(self):
+        self.cleanup = BlobCleanup(self.record.clock)
 
     @property
     def manifest(self):
@@ -127,15 +131,17 @@ class CopySession:
         binding = self.directory / "session.json"
         if not binding.exists():
             durable_replace(binding, json.dumps(data, ensure_ascii=False).encode())
+        self.cleanup.keep(blob)
         if blob.exists():
             read_verified_blob(blob)
         else:
             durable_replace(blob, content)
         durable_replace(self.manifest, json.dumps(data, ensure_ascii=False).encode())
         self.captured = digest
+        self.finishing = False
         self.last_source = current
         if old and old != blob:
-            old.unlink(missing_ok=True)
+            self.cleanup.discard(old)
 
     def _resolve_revert(self):
         # A → B → A: do not rewrite A or let the older B reach the mount.
@@ -158,6 +164,10 @@ class CopySession:
             self.record.native_saved(verified=current)
 
     def tick(self):
+        self.cleanup.retry()
+        # Copies drive individual records without a LocalSaveQueue timer.
+        # A published copy may have no further captures to trigger publish().
+        self.record.cleanup.retry()
         if not self.closed or self.final_capture:
             try:
                 self.capture()
@@ -174,22 +184,33 @@ class CopySession:
                 raise SaveError(self.capture_error)
             self.record.validate()  # Mount, destination and conflicts on every attempt.
             if self.blob:
-                if self.captured == self.published:
+                if self.captured == self.published and not self.finishing:
                     self._resolve_revert()
                 else:
-                    queued = self.record.blob
-                    if queued is None or queued.stem != self.captured:
+                    # Redo can reuse a body retired by undo. Until it is staged
+                    # again that body is only awaiting manifest removal.
+                    queued = None if self.record.cleanup_only else self.record.blob
+                    if not self.finishing and (queued is None or queued.stem != self.captured):
                         self.record.stage(read_verified_blob(self.blob))
                     # Retirement shortens the sync interval, but failed writes still back off.
                     close_due = self.closed and self.record.clock() >= self.record.retry_at
-                    self.record.publish(force=self.force or close_due)
+                    try:
+                        self.record.publish(force=self.force or close_due)
+                    finally:
+                        if self.record.cleanup_only:
+                            # The mount advanced even though pending.json remains.
+                            # A subsequent undo must compare against the new copy.
+                            self.published = self.captured
+                            self.finishing = True
                     if self.record.error:
                         raise SaveError(self.record.error)
                 if self.record.blob is None:
                     self.published = self.captured
+                    self.finishing = True
                     self.manifest.unlink(missing_ok=True)
-                    self.blob.unlink(missing_ok=True)
+                    self.cleanup.discard(self.blob)
                     self.captured = ""
+                    self.finishing = False
             self.error = ""
         except (SaveError, OSError, ValueError) as exc:
             self.error = str(exc)

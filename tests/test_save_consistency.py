@@ -17,7 +17,7 @@ from test_core import docx
 from twodrive_office import cli
 from twodrive_office.bridge import Bridge
 from twodrive_office.local_save import LocalSaveQueue
-from twodrive_office.policy import SaveError, Settings
+from twodrive_office.policy import SaveError, Settings, atomic_write
 from twodrive_office.wine import complete_native_digest, prepare_native
 
 
@@ -68,6 +68,71 @@ class SaveConsistencyTests(unittest.TestCase):
         queue.allow_recovery()
         queue.tick()
         return queue
+
+    def test_undo_after_failed_publication_replaces_pending_edit(self):
+        key = self.open()
+        session = self.bridge.sessions[key]
+        self.bridge.save(key, docx("A"), revision=1)
+        with patch("twodrive_office.local_save.atomic_write", side_effect=OSError("offline")), \
+                self.assertRaisesRegex(OSError, "offline"):
+            self.bridge.save(key, docx("B"), revision=2)
+        self.assertEqual(session.last_revision, 1)
+        self.assertEqual(session.local.blob.read_bytes(), docx("B"))
+        self.assertEqual(self.target.read_bytes(), docx("A"))
+        with patch("twodrive_office.local_save.atomic_write", wraps=atomic_write) as write:
+            result = self.bridge.save(key, docx("A"), revision=3)
+            self.bridge.flush(key)
+        self.assertEqual(result["status"], "saved_local")
+        self.assertFalse(result["unchanged"])
+        self.assertEqual(result["cloud_status"], "managed_by_twodrive")
+        self.assertEqual(result["sync_error"], "")
+        self.assertFalse(self.bridge.local_saves.pending())
+        self.assertEqual(self.target.read_bytes(), docx("A"))
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[2], docx("A"))
+
+    def test_undo_after_old_blob_cleanup_failure_reuses_A_safely(self):
+        key = self.open()
+        record = self.bridge.sessions[key].local
+        self.bridge.save(key, docx("A"), defer=True)
+        first = record.blob
+        with patch.object(Path, "unlink", autospec=True, side_effect=OSError("busy")) as unlink:
+            changed = self.bridge.save(key, docx("B"), defer=True)
+        unlink.assert_called_once_with(first, missing_ok=True)
+        self.assertEqual(changed["status"], "saved_local")
+        self.assertEqual(record.blob.read_bytes(), docx("B"))
+        result = self.bridge.save(key, docx("A"), defer=True)
+        self.assertFalse(result["unchanged"])
+        self.assertEqual(result["cloud_status"], "pending_interval")
+        self.assertEqual(Path(result["local_path"]), first)
+        self.assertEqual(json.loads(record.manifest.read_text())["blob"], first.name)
+        self.assertEqual(self.target.read_bytes(), docx("original"))
+        with patch("twodrive_office.local_save.atomic_write", wraps=atomic_write) as write:
+            self.bridge.local_saves.tick()
+            self.assertEqual(first.read_bytes(), docx("A"))
+            self.bridge.flush(key)
+            self.bridge.flush(key)
+        write.assert_called_once()
+        self.assertFalse(self.bridge.local_saves.pending())
+        self.assertEqual(self.target.read_bytes(), docx("A"))
+        self.assertFalse(list(record.directory.glob("*.document")))
+
+    def test_failed_publication_invalidates_previous_native_snapshot(self):
+        key = self.open()
+        def snapshot(revision):
+            return json.dumps({"revision": revision, "source_path": str(self.target), "binary": "A"}).encode()
+        with patch("twodrive_office.converter.convert_snapshot", return_value=docx("A")) as convert:
+            self.bridge.save_snapshot(key, snapshot(1))
+            with patch("twodrive_office.local_save.atomic_write", side_effect=OSError("offline")), \
+                    self.assertRaises(OSError):
+                self.bridge.save(key, docx("B"), revision=2)
+            result = self.bridge.save_snapshot(key, snapshot(3))
+            self.assertEqual(convert.call_count, 2)
+            self.bridge.save_snapshot(key, snapshot(4))
+            self.assertEqual(convert.call_count, 2)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), docx("A"))
+        self.assertFalse(self.recover().pending())
+        self.assertEqual(self.target.read_bytes(), docx("A"))
 
     def close_during_request(self, key, operation, pause_at=1):
         session = self.bridge.sessions[key]
