@@ -187,11 +187,16 @@ class Bridge:
                 self.validate_unchanged_target(session)
             else:
                 session.local.settings = self.settings
+                # A failed stage may already have replaced the local revision.
+                # Neither fast path may acknowledge the previous one.
+                session.snapshot_digest = session.content_digest = None
                 session.local.stage(content)
-            if not defer:
-                session.local.publish(force=True)
+            # These identify the durable content, even if publication fails.
+            # Only advance the request number after the requested work succeeds.
             session.snapshot_digest = snapshot_digest
             session.content_digest = content_digest
+            if not defer:
+                session.local.publish(force=True)
             if revision is not None:
                 session.last_revision = revision
             return dict(self.saved_result(session), unchanged=unchanged)

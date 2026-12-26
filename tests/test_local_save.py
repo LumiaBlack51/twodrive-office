@@ -6,8 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from twodrive_office.local_save import LocalSaveQueue
-from twodrive_office.policy import Settings, SaveError, fingerprint, plan_save
+from twodrive_office.local_save import LocalSaveQueue, durable_replace
+from twodrive_office.policy import Settings, SaveError, atomic_write, fingerprint, plan_save
 
 
 class LocalSaveTests(unittest.TestCase):
@@ -56,6 +56,118 @@ class LocalSaveTests(unittest.TestCase):
         self.queue.tick()
         self.queue.close(self.record)
         self.assertEqual(fingerprint(self.target), before)
+
+    def fail_unlink_once(self, path):
+        unlink = Path.unlink
+        def fail(current, *args, **kwargs):
+            nonlocal path
+            if current == path:
+                path = None
+                raise OSError("busy")
+            return unlink(current, *args, **kwargs)
+        return patch.object(Path, "unlink", fail)
+
+    def test_published_blob_cleanup_retries_without_rewriting_target(self):
+        self.record.stage(b"latest")
+        blob = self.record.blob
+        with self.fail_unlink_once(blob), patch("twodrive_office.local_save.atomic_write", wraps=atomic_write) as write:
+            self.now = 180
+            self.queue.tick()
+            saved = fingerprint(self.target)
+            self.assertEqual(self.target.read_bytes(), b"latest")
+            self.assertFalse(self.record.manifest.exists())
+            self.assertTrue(blob.exists())
+            self.assertFalse(self.queue.pending())
+            self.assertEqual((self.record.error, self.record.failures, self.record.retry_at), ("", 0, 0))
+            self.assertFalse(self.queue.has_runnable_work())
+            self.now = 182
+            self.assertTrue(self.queue.has_runnable_work())
+            for self.now in (182, 186, 194, 210):
+                self.queue.tick()
+                self.assertEqual(fingerprint(self.target), saved)
+        write.assert_called_once()
+        self.assertFalse(blob.exists())
+        self.assertFalse(self.queue.has_runnable_work())
+
+    def test_manifest_cleanup_retries_without_reinvoking_the_writer(self):
+        self.record.stage(b"latest")
+        def writer():
+            self.target.write_bytes(b"native")
+            return fingerprint(self.target)
+        with self.fail_unlink_once(self.record.manifest):
+            self.record.writer = writer
+            self.now = 180
+            self.queue.tick()
+            self.assertTrue(self.queue.pending())
+            self.assertTrue(self.record.manifest.exists())
+            self.assertEqual(self.target.read_bytes(), b"native")
+            self.record.writer = lambda: self.fail("native save repeated during cleanup")
+            self.now = 182
+            self.queue.tick()
+        self.assertFalse(self.queue.pending())
+        self.assertFalse(self.record.manifest.exists())
+        self.assertFalse(list(self.record.directory.glob("*.document")))
+
+    def test_new_stage_after_manifest_cleanup_failure_still_publishes(self):
+        self.record.stage(b"first")
+        with self.fail_unlink_once(self.record.manifest), self.assertRaises(OSError):
+            self.record.publish(force=True)
+        self.record.stage(b"second")
+        self.record.publish(force=True)
+        self.assertEqual(self.target.read_bytes(), b"second")
+        self.assertFalse(self.queue.pending())
+
+    def test_native_save_with_busy_manifest_never_republishes_superseded_body(self):
+        self.record.stage(b"pending")
+        self.target.write_bytes(b"native")
+        saved = fingerprint(self.target)
+        with self.fail_unlink_once(self.record.manifest), self.assertRaises(OSError):
+            self.record.native_saved()
+        self.now = 180
+        self.queue.tick()
+        self.assertEqual(fingerprint(self.target), saved)
+        self.assertEqual(self.target.read_bytes(), b"native")
+        self.assertFalse(self.queue.pending())
+        self.record.stage(b"next")
+        self.queue.close(self.record)
+        self.assertEqual(self.target.read_bytes(), b"next")
+
+    def test_manifest_sync_failure_after_rename_blocks_stale_publication(self):
+        self.record.stage(b"A")
+        def fail_after_replace(path, content):
+            durable_replace(path, content)
+            if path == self.record.manifest:
+                raise OSError("directory sync failed")
+        with patch("twodrive_office.local_save.durable_replace", fail_after_replace), self.assertRaises(OSError):
+            self.record.stage(b"B")
+        manifest = self.record.manifest.read_bytes()
+        self.queue.close(self.record)
+        self.assertEqual(self.target.read_bytes(), b"original")
+        self.assertEqual(self.record.manifest.read_bytes(), manifest)
+        self.queue.shutdown()
+        queue = self.make_queue()
+        self.assertTrue(queue.pending())
+        queue.allow_recovery()
+        queue.tick()
+        self.assertEqual(self.target.read_bytes(), b"B")
+        self.assertFalse(queue.pending())
+
+    def test_native_save_cleanup_cannot_remove_reused_pending_content(self):
+        self.record.stage(b"first")
+        blob = self.record.blob
+        self.target.write_bytes(b"native")
+        with self.fail_unlink_once(blob):
+            self.record.native_saved()
+        self.assertFalse(self.queue.pending())
+        self.record.stage(b"first")
+        self.now = 10
+        self.queue.tick()
+        self.assertEqual(blob.read_bytes(), b"first")
+        self.assertTrue(self.queue.pending())
+        self.assertEqual(self.target.read_bytes(), b"native")
+        self.queue.close(self.record)
+        self.assertEqual(self.target.read_bytes(), b"first")
+        self.assertFalse(self.queue.pending())
 
     def test_permission_failures_release_temporary_descriptors_on_every_retry(self):
         self.record.settings = replace(self.settings, sync_interval_seconds=1)

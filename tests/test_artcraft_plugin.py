@@ -127,6 +127,74 @@ class PluginTests(unittest.TestCase):
         self.runtime.tick()
         self.assertEqual(state.plan.target.read_bytes(), newer)
 
+    def fail_cleanup(self, path):
+        unlink = Path.unlink
+        def fail(current, *args, **kwargs):
+            if current == path:
+                raise OSError("busy")
+            return unlink(current, *args, **kwargs)
+        return patch.object(Path, "unlink", fail)
+
+    def test_queue_manifest_cleanup_failure_does_not_hide_undo(self):
+        state = self.revert_before_deadline()
+        original = self.source.read_bytes()
+        self.source.write_bytes(package(text="B"))
+        self.now = 10
+        with self.fail_cleanup(state.record.manifest):
+            self.runtime.tick()
+        self.assertEqual(state.plan.target.read_bytes(), package(text="B"))
+        self.assertTrue(state.record.manifest.exists())
+        self.source.write_bytes(original)
+        self.now = 12
+        self.runtime.tick()
+        self.assertFalse(state.error)
+        self.assertEqual(state.plan.target.read_bytes(), original)
+        self.assertFalse(self.command("status")["result"]["pending"])
+
+    def test_cleanup_after_publication_retries_without_writing_again(self):
+        self.enable()
+        self.runtime.tick()
+        state = self.state()
+        for kind in ("queue manifest", "queue body", "capture manifest", "capture body"):
+            with self.subTest(kind=kind):
+                self.source.write_bytes(package(text=kind))
+                self.runtime.tick()
+                path = {"queue manifest": state.record.manifest, "queue body": state.record.blob,
+                        "capture manifest": state.manifest,
+                        "capture body": state.blob}[kind]
+                self.now += 5
+                with self.fail_cleanup(path):
+                    self.runtime.tick()
+                current = fingerprint(state.plan.target)
+                self.assertEqual(state.plan.target.read_bytes(), self.source.read_bytes())
+                self.assertTrue(path.exists())
+                self.now += 2
+                self.runtime.tick()
+                self.assertFalse(path.exists())
+                self.assertFalse(state.error)
+                self.assertFalse(self.command("status")["result"]["pending"])
+                self.assertEqual(fingerprint(state.plan.target), current)
+
+    def test_delayed_cleanup_keeps_recaptured_body(self):
+        self.enable()
+        self.runtime.tick()
+        state = self.state()
+        first = state.blob
+        original = self.source.read_bytes()
+        self.source.write_bytes(package(text="B"))
+        with self.fail_cleanup(first):
+            self.runtime.tick()
+        self.source.write_bytes(original)
+        self.runtime.tick()
+        self.now = 2
+        self.runtime.tick()
+        self.assertEqual(first.read_bytes(), original)
+        self.assertFalse(state.error)
+        self.now = 5
+        self.runtime.tick()
+        self.assertEqual(state.plan.target.read_bytes(), original)
+        self.assertFalse(self.command("status")["result"]["pending"])
+
     def test_offline_capture_retries_and_keeps_recovery_after_shutdown(self):
         self.enable()
         state = self.state()
