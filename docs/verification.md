@@ -707,7 +707,9 @@ Ribbon 按活动文档的会话读取保存状态。控制器回归覆盖同一�
 
 清理只处理当前会话确定已被替代或已提交的正文。持续删除失败或异常退出可能留下文件。不会在重启时按扩展名清扫恢复目录。重启后存在清单且目标指纹已变化时，仍按冲突保留，需人工比对。修复无法重建旧版已丢失的内容。
 
-- Python 3.12.3 通过 171 项，含 37 项 Craft 插件测试。Node 18.19.1 通过 29 项。MinGW 13 交叉编译 Wine x64 DLL 通过。
+- Python 3.12.3 通过 172 项，含 38 项 Craft 插件测试。Node 18.19.1 通过 29 项。MinGW 13 交叉编译 Wine x64 DLL 通过。
 - LibreOffice 26.8.3.1 以 `--headless`、独立临时 UserInstallation 加载 OXT。Writer 原位保存、原生保存后撤销、暂停、外部冲突、未命名文档、Calc 与 Impress 副本导出通过。文档枚举为空，进程自然退出。
 - ONLYOFFICE Desktop Editors 10.0.0 Flatpak 使用认证 TCP Xvfb，禁用 X11 和 Wayland 套接字。在沙箱 shell 内设置 DISPLAY 和 XDG 目录，交互前核对实际进程环境、私有配置、实例 UDP 与调试 TCP 端口归属。带 PNG 的 DOCX、XLSX、PPTX 原位测试通过，覆盖 12 秒空闲稳定性、延迟回执期间立即保存、丢失回复重试、暂停、撤销重做及关窗提交。三次均确认测试文档和窗口关闭、编辑器自然退出。原生模型和保存点依赖 Desktop SDK，公开网页插件 API 不提供同等能力。
 - Craft 固定协议 2.2 提案的 9 个源码文件通过摘要核对。使用最小辅助代码与解压后的插件完成 WordCraft、GridCraft 和 DeckCraft 的 process、push、dialog 组件往返测试。未在官方宿主安装或验证界面，未运行真实 Microsoft Office、CFAPI、真实 TwoDrive 挂载或 OneDrive 上传。
+
+[Dot 对首轮提交的审查](https://github.com/LumiaBlack51/twodrive-office/pull/19#issuecomment-8083155214) 指出 Craft 重做时还可能跳过写入。在 `0061707` 复现，A 已发布、B 已暂存，撤销到 A 时让队列清单删除失败，随后重做 B。原实现清空队列后目标仍为 A。修复后，重做会重新登记待清理的 B。第 10 秒读到 B，两层清单都已删除，第 15 秒目标指纹未变。

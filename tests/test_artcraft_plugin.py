@@ -151,6 +151,32 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(state.plan.target.read_bytes(), original)
         self.assertFalse(self.command("status")["result"]["pending"])
 
+    def test_redo_reactivates_body_retired_by_undo_before_manifest_cleanup(self):
+        state = self.revert_before_deadline()
+        original = self.source.read_bytes()
+        edit = package(text="B")
+        with self.fail_cleanup(state.record.manifest):
+            self.runtime.tick()
+        self.assertTrue(state.error)
+        self.assertEqual(state.plan.target.read_bytes(), original)
+        self.assertEqual(state.record.blob.read_bytes(), edit)
+        self.assertTrue(state.record.manifest.exists())
+        self.source.write_bytes(edit)
+        self.runtime.tick()
+        self.assertEqual(state.plan.target.read_bytes(), original)
+        self.assertTrue(self.command("status")["result"]["pending"])
+        self.now = 10
+        self.runtime.tick()
+        self.assertEqual(state.plan.target.read_bytes(), edit)
+        self.assertFalse(state.error)
+        self.assertFalse(self.command("status")["result"]["pending"])
+        self.assertFalse(state.record.manifest.exists())
+        self.assertFalse(state.manifest.exists())
+        published = fingerprint(state.plan.target)
+        self.now = 15
+        self.runtime.tick()
+        self.assertEqual(fingerprint(state.plan.target), published)
+
     def test_cleanup_after_publication_retries_without_writing_again(self):
         self.enable()
         self.runtime.tick()

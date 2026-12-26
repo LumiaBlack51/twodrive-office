@@ -187,7 +187,9 @@ class CopySession:
                 if self.captured == self.published and not self.finishing:
                     self._resolve_revert()
                 else:
-                    queued = self.record.blob
+                    # Redo can reuse a body retired by undo. Until it is staged
+                    # again that body is only awaiting manifest removal.
+                    queued = None if self.record.cleanup_only else self.record.blob
                     if not self.finishing and (queued is None or queued.stem != self.captured):
                         self.record.stage(read_verified_blob(self.blob))
                     # Retirement shortens the sync interval, but failed writes still back off.
