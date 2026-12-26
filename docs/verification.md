@@ -745,3 +745,12 @@ Ribbon 按活动文档的会话读取保存状态。控制器回归覆盖同一�
 - 7 项重连测试通过，含上述四项、正在写临时文件时外部修改、正常恢复和成功发布后重连。在独立 TwoDrive FUSE 模拟挂载上，用真实的等长改写得到完全一致的五项文件属性，无需替换时钟。重连、编辑、强制提交和重启恢复均保住 B，已有暂存 C 仍可恢复。初次模拟外部改写时，FUSE 曾因后台状态变化拒绝测试端的截断或替换。使用独立文件名、等待后台完成并核实 B 实际写入后再检查冲突。
 - 额外读取会增加大文件的本地 I/O。此增强针对桥接直接原位发布的会话，Wine 原生写入、LibreOffice 原生保存和独立副本沿用各自的检查。内容核对与替换之间仍存在并发窗口，不能作为多方协同编辑保证。
 - 补丁全量回归通过 191 项 Python 和 32 项 Node。重新打包的 OXT 通过上述 LibreOffice 无界面测试。ONLYOFFICE Desktop 10.0.0 在独立显示上再次通过 PPTX 空闲重连、编辑、延迟及丢失回执、关窗提交，文档及窗口关闭，进程自然退出。
+
+## 2026-12-26 · Linux v0.3.6 正式版发布核验
+
+[Linux v0.3.6](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6) 的正式版范围为 LibreOffice OXT、ONLYOFFICE Desktop 插件及 Wine / Soda x64 安装包。沿用已验证的注解标签和附件，源码归档和 Wine ZIP 中保留最初的预览标注。已安装同版预览包的用户无需重装。原生 Windows 仍为源码预览，Craft 仍为独立的协议预览。
+
+- 标签指向 [`67eb7e5`](https://github.com/LumiaBlack51/twodrive-office/commit/67eb7e5667bc2c1eb59dc19f05f0efeec0cfe30e)，与 [Dot 复审](https://github.com/LumiaBlack51/twodrive-office/pull/29#issuecomment-8084742242)的 `fcf19d6` 文件树相同。[Linux 构建](https://github.com/LumiaBlack51/twodrive-office/actions/runs/51898177156)和 [Windows 检查](https://github.com/LumiaBlack51/twodrive-office/actions/runs/51898177319)均通过。
+- 重新下载三个安装包、`SHA256SUMS` 和 `verification.json`，核对附件集合、上传状态、大小、SHA-256 和标签目标。五件均与留存副本逐字节一致。另核对 Linux Actions 归档 `17892423056` 的大小和 SHA-256。三个安装包和校验文件与该归档逐字节一致，包内文件清单、ZIP 完整性和源码文件均通过核对。
+- 从标签对应的干净源码重跑 191 项 Python 和 32 项 Node 测试，全部通过。用同一份 OXT 在独立临时配置中重跑 LibreOffice 26.8.3.1 无界面测试，文档全部关闭，进程自然退出。使用下载的 ONLYOFFICE 插件和 Wine ZIP 所含桥接程序，在上述隔离条件下复测 Desktop Editors 10.0.0 带 PNG 的 DOCX，空闲重连、编辑、回执丢失重试、撤销重做和关窗提交通过，文档及窗口关闭，进程自然退出。
+- 测试仅用合成文档和临时模拟挂载。Wine 验证使用模拟 Office 宿主，未实测本版本在真实 Microsoft Office、生产 CFAPI、官方 Craft 宿主或 OneDrive 上传环境中的表现。ONLYOFFICE 依赖 Desktop 原生接口，公开网页插件 API 不在支持范围。

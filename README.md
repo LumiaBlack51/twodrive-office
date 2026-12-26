@@ -6,7 +6,7 @@
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 <p align="center">
   <a href="#安装"><strong>开始使用</strong></a> ·
-  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6">下载 Linux 预览版</a> ·
+  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6">下载 Linux 正式版 v0.3.6</a> ·
   <a href="docs/usage.md">使用与恢复</a> ·
   <a href="docs/verification.md">验证记录</a>
 </p>
@@ -26,6 +26,8 @@
 ## 安装
 
 Linux 需要 **Python 3.10+**、对应编辑器，以及已登录并挂载的 TwoDrive。默认挂载目录是 `~/TwoDrive/OneDrive`。还没有挂载时，先完成 [TwoDrive 安装与登录](https://github.com/LumiaBlack51/twodrive/blob/main/doc/getting-started.zh-CN.md)。
+
+已安装 Linux v0.3.6 预览版的用户无需重装。正式版沿用同一组安装包和校验值，源码归档和 Wine ZIP 内的说明仍保留发布时的预览标注。从旧版本升级时，请正常退出编辑器，保留待同步版本，并一起更新插件和配套桥接服务。
 
 **LibreOffice 或 ONLYOFFICE**　在源码目录配置挂载，然后只运行对应编辑器的安装命令。安装脚本会构建插件，下次启动编辑器时生效。需要安装脚本时，可以下载并解压 [v0.3.6 源码 ZIP](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.6.zip)。
 

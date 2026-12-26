@@ -3,7 +3,7 @@
 This adapter runs a small native x64 COM DLL inside Word, Excel and PowerPoint.
 The existing Linux Python bridge validates paths and persists local revisions.
 It does not require .NET, VSTO, Microsoft Graph access or changes to TwoDrive.
-Download the [v0.3.6 Linux preview](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6). For native Windows, see the [CFAPI add-in guide](https://github.com/LumiaBlack51/twodrive-office/blob/main/docs/msoffice.md).
+Download the [stable v0.3.6 Linux release](https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6). If you already installed the v0.3.6 preview, the DLL and bridge are identical. For native Windows, see the [CFAPI add-in guide](https://github.com/LumiaBlack51/twodrive-office/blob/main/docs/msoffice.md).
 
 Named DOCX/XLSX/PPTX files inside the configured TwoDrive mount enable on open.
 The Office STA timer checks documents once per second. Timer captures normally

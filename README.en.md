@@ -6,7 +6,7 @@
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center">
   <a href="#get-started"><strong>Get started</strong></a> ·
-  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6">Linux preview downloads</a> ·
+  <a href="https://github.com/LumiaBlack51/twodrive-office/releases/tag/v0.3.6">Download v0.3.6 for Linux (stable)</a> ·
   <a href="docs/usage.md">Usage and recovery (中文)</a> ·
   <a href="docs/verification.md">Verification record</a>
 </p>
@@ -22,6 +22,8 @@ Open a document in your TwoDrive mount on Linux and AutoSave turns on for that d
 | **WordCraft, GridCraft and DeckCraft** | Protocol preview for copying versions the editor has written to disk. Installation awaits a verified official host. | [Craft protocol and recovery (中文)](docs/artcraft.md) |
 
 ## Get started
+
+If you already installed the Linux v0.3.6 preview, you can keep it. The stable release uses the same packages and checksums. The source archive and Wine ZIP still contain the original preview labels. When upgrading from an earlier version, close your editors normally, keep pending revisions and update the extension and its bridge together.
 
 For LibreOffice and ONLYOFFICE, use Python 3.10+ and an active TwoDrive mount. From the source checkout, configure the mount and run the installer for your editor. Restart the editor when convenient. [Set up the TwoDrive client](https://github.com/LumiaBlack51/twodrive/blob/main/doc/getting-started.md) · [Download v0.3.6 source with the installers](https://github.com/LumiaBlack51/twodrive-office/archive/refs/tags/v0.3.6.zip)
 
