@@ -192,6 +192,20 @@ def fingerprint(path: Path):
         return None
 
 
+def target_digest(path, expected):
+    """Read a stable baseline even on filesystems with coarse timestamps."""
+    conflict = "目标文件被其他程序修改，请重新加载文档或另存副本"
+    checksum = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if stat_fingerprint(os.fstat(stream.fileno())) != expected:
+            raise SaveError(conflict)
+        while block := stream.read(256 * 1024):
+            checksum.update(block)
+        if stream.tell() != expected[2] or stat_fingerprint(path.lstat()) != expected:
+            raise SaveError(conflict)
+    return checksum.hexdigest()
+
+
 def verified_publication(path, written, content):
     # TwoDrive may report a zero length between rename and the writer's close.
     # Match the writer's identity, then check the closed file's bytes as even
@@ -211,7 +225,7 @@ def verified_publication(path, written, content):
         return verified
 
 
-def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected):
+def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected, expected_digest=None):
     prepare_target(settings, plan)
     if fingerprint(plan.target) != expected:
         raise SaveError("目标文件被其他程序修改，请检查后重新开启自动保存")
@@ -224,7 +238,8 @@ def atomic_write(settings: Settings, plan: SavePlan, content: bytes, expected):
             stream.flush()
             os.fsync(stream.fileno())
             prepare_target(settings, plan)
-            if fingerprint(plan.target) != expected:
+            if (fingerprint(plan.target) != expected or
+                    (expected_digest is not None and target_digest(plan.target, expected) != expected_digest)):
                 raise SaveError("保存时检测到目标冲突，原文件已保留")
             # FUSE queues completed uploads on close. Keep the temporary
             # handle open through rename so only the final name is queued.

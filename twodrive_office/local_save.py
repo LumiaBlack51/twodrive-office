@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .policy import SaveError, SavePlan, Settings, atomic_write, fingerprint, prepare_target
+from .policy import SaveError, SavePlan, Settings, atomic_write, fingerprint, prepare_target, target_digest
 
 
 def state_directory():
@@ -51,6 +51,9 @@ def read_manifest(path: Path):
     target.encode("utf-8")  # JSON escapes can introduce lone surrogates.
     if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.document", name):
         raise ValueError("暂存清单正文文件名无效")
+    if "expected_digest" in data and (not isinstance(data["expected_digest"], str)
+                                       or not re.fullmatch(r"[0-9a-f]{64}", data["expected_digest"])):
+        raise ValueError("暂存清单目标摘要无效")
     return data
 
 
@@ -97,6 +100,7 @@ class BlobCleanup:
 class LocalRevision:
     def __init__(self, settings, plan, expected, root, clock=time.monotonic):
         self.settings, self.plan, self.expected = settings, plan, expected
+        self.expected_digest = None
         self.clock, self.lock = clock, threading.RLock()
         self.directory = root / hashlib.sha256(str(plan.target).encode()).hexdigest()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -120,9 +124,11 @@ class LocalRevision:
         self.recovered = False
         self.auto_publish = True
 
-    def validate(self):
+    def validate(self, *, check_content=True):
         prepare_target(self.settings, self.plan)
-        if fingerprint(self.plan.target) != self.expected:
+        if (fingerprint(self.plan.target) != self.expected or
+                (check_content and self.expected_digest is not None and
+                 target_digest(self.plan.target, self.expected) != self.expected_digest)):
             raise SaveError("目标文件被其他程序修改；本地待同步版本已保留")
 
     def verify_blob(self):
@@ -162,6 +168,8 @@ class LocalRevision:
             data = {"target": str(self.plan.target), "in_place": self.plan.in_place,
                     "extension": self.plan.extension, "expected": self.expected,
                     "blob": blob.name, "mount_root": str(self.settings.mount_root)}
+            if self.expected_digest is not None:
+                data["expected_digest"] = self.expected_digest
             durable_replace(self.manifest, json.dumps(data, ensure_ascii=False).encode())
             self.blob = blob
             self.cleanup_only = False
@@ -186,13 +194,18 @@ class LocalRevision:
                 # only while this queue holds the destination lock.
                 if self.guard.closed:
                     raise SaveError("自动保存会话已结束，请重新开启")
-                self.validate()
+                # atomic_write checks the digest immediately before replacement.
+                self.validate(check_content=self.cleanup_only or self.writer is not None)
                 content = self.verify_blob()
                 if not self.cleanup_only:
                     if self.writer:
                         self.expected = self.writer()
                     else:
-                        self.expected = atomic_write(self.settings, self.plan, content, self.expected)
+                        self.expected = atomic_write(self.settings, self.plan, content, self.expected,
+                                                     self.expected_digest)
+                        if self.expected_digest is not None:
+                            # verify_blob and atomic_write both checked these bytes.
+                            self.expected_digest = self.blob.stem
                     # If retiring pending.json fails, retry just that step.
                     self.cleanup_only = True
                 self._finish()
@@ -256,6 +269,7 @@ class LocalSaveQueue:
                 plan = SavePlan(Path(data["target"]), data["in_place"], data["extension"])
                 expected = tuple(data["expected"]) if data["expected"] is not None else None
                 record = LocalRevision(self.settings, plan, expected, self.root, self.clock)
+                record.expected_digest = data.get("expected_digest")
                 # Until flock was acquired another editor could replace the
                 # manifest. Never publish or unlink a different revision.
                 if record.directory != manifest.parent or read_manifest(manifest) != data:

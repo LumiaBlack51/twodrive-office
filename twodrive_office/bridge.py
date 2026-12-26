@@ -18,7 +18,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
-from .policy import Settings, SaveError, SavePlan, atomic_write, check_source, fingerprint, normalized, plan_save, prepare_target
+from .policy import Settings, SaveError, SavePlan, check_source, fingerprint, normalized, plan_save, target_digest
 from .lifecycle import Activity, BridgePublisher
 from .local_save import LocalSaveQueue
 
@@ -149,9 +149,9 @@ class Session:
             yield
 
 
-def target_version(plan: SavePlan, expected):
+def target_version(plan: SavePlan, expected, digest):
     """Keep nanosecond timestamps and inode numbers out of JS floating point."""
-    identity = json.dumps([str(plan.target), plan.in_place, expected], separators=(",", ":"))
+    identity = json.dumps([str(plan.target), plan.in_place, expected, digest], separators=(",", ":"))
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
@@ -171,6 +171,15 @@ class Bridge:
                          data.get("copy_directory"))
         if plan.in_place and data.get("confirm_source") is not True:
             raise SaveError("请确认选择的原文件就是当前打开的文档")
+        native_publish = data.get("native_publish") is True and plan.in_place
+        expected = fingerprint(plan.target)
+        if plan.in_place and expected is None:
+            raise SaveError("原文件已移动或删除，请重新加载文档或另存副本")
+        # Keep potentially slow mount reads outside the session registry lock.
+        digest = target_digest(plan.target, expected) if plan.in_place and not native_publish else None
+        version = target_version(plan, expected, digest)
+        if "resume_version" in data and data["resume_version"] != version:
+            raise SaveError("保存目标已变化，自动保存已停止，请重新加载文档或另存副本")
         with self.lock:
             self.prune()
             if any(s.plan.target == plan.target for s in self.sessions.values()):
@@ -178,13 +187,8 @@ class Bridge:
             if len(self.sessions) >= 100:
                 raise SaveError("打开的自动保存会话过多")
             key = secrets.token_urlsafe(24)
-            expected = fingerprint(plan.target)
-            version = target_version(plan, expected)
-            if (plan.in_place and expected is None) or (
-                    "resume_version" in data and data["resume_version"] != version):
-                raise SaveError("保存目标已变化，自动保存已停止，请重新加载文档或另存副本")
             local = self.local_saves.open(plan, expected)
-            native_publish = data.get("native_publish") is True and plan.in_place
+            local.expected_digest = digest
             local.auto_publish = not native_publish
             self.sessions[key] = Session(plan, expected, normalized(data["source_path"]) if data.get("source_path") else None,
                                          local=local, native_publish=native_publish)
@@ -239,7 +243,8 @@ class Bridge:
             # Only our own successful publication may advance the baseline.
             # A heartbeat must never adopt an external replacement by stat'ing it.
             return {"status": "saved_local", "target": str(session.plan.target),
-                    "target_version": target_version(session.plan, session.local.expected),
+                    "target_version": target_version(session.plan, session.local.expected,
+                                                     session.local.expected_digest),
                     "local_path": str(session.local.blob) if session.local.blob else str(session.plan.target),
                     "sync_error": session.local.error,
                     "cloud_status": "pending_interval" if session.local.blob else "managed_by_twodrive"}

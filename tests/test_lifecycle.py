@@ -49,11 +49,11 @@ class LifecycleTests(unittest.TestCase):
             started, release = threading.Event(), threading.Event()
             server.activity.idle = lambda timeout: release.is_set() and not server.activity.connections
 
-            def write(settings, plan, content, expected):
+            def write(settings, plan, content, expected, expected_digest):
                 if plan.target == first:
                     started.set()
                     self.assertTrue(release.wait(10))
-                return atomic_write(settings, plan, content, expected)
+                return atomic_write(settings, plan, content, expected, expected_digest)
 
             def request(path, body=None):
                 req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}" + path,
